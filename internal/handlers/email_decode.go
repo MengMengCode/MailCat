@@ -1,12 +1,16 @@
 package handlers
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"net/mail"
 	"strings"
+
+	"golang.org/x/net/html/charset"
 
 	"mailcat/internal/models"
 	"mailcat/internal/utils"
@@ -25,6 +29,10 @@ type decodedEmail struct {
 // subject/body/html_body 均为解码后的内容，读取路径不得再依据 CTE 或内容特征
 // 做第二次解码。解析或解码失败时返回 error，由调用方拒绝接收。
 func decodeEmailRequest(req *models.EmailRequest) error {
+	if err := decodeRawEmailTransport(req); err != nil {
+		return err
+	}
+
 	req.Subject = utils.DecodeHeader(req.Subject)
 	req.From = utils.DecodeHeader(req.From)
 	req.To = utils.DecodeHeader(req.To)
@@ -59,6 +67,15 @@ func decodeEmailRequest(req *models.EmailRequest) error {
 		}
 		mediaType = parsedType
 	}
+
+	// 附件和非文本 part 不是正文，不能进入 body/html_body，也不能经过 textToHTML。
+	if isAttachment(headerValue(req.Headers, "content-disposition")) ||
+		(mediaType != "" && !strings.HasPrefix(mediaType, "text/")) {
+		req.Body = ""
+		req.HTMLBody = ""
+		return nil
+	}
+
 	encoding := headerValue(req.Headers, "content-transfer-encoding")
 
 	if encoding != "" && !strings.HasPrefix(mediaType, "multipart/") {
@@ -92,18 +109,39 @@ func decodeEmailRequest(req *models.EmailRequest) error {
 	return nil
 }
 
-// applyParsedBody 采用 raw MIME 解析出的正文。raw 是权威来源：只要有正文 part，
-// 就覆盖客户端提交的 body/html_body；只有完全没有正文时才保留客户端内容。
-func applyParsedBody(req *models.EmailRequest, parsed *decodedEmail) {
-	if parsed.TextBody != "" || parsed.HTMLBody != "" {
-		req.Body = parsed.TextBody
-		req.HTMLBody = parsed.HTMLBody
-		// 没有 text part 时用 HTML 作为正文，保证列表/详情 API 的 content/body 非空。
-		if req.Body == "" {
-			req.Body = parsed.HTMLBody
-		}
+// decodeRawEmailTransport 把 Worker 以 base64 上传的原始字节还原为字符串。
+// Go 字符串可保存任意字节，因此后续 MIME 解析和入库都不会丢字节；同时保留了
+// 旧的 raw_email 字段：新 Worker 只发送 raw_email_base64，旧客户端仍可发送 raw_email。
+func decodeRawEmailTransport(req *models.EmailRequest) error {
+	if strings.TrimSpace(req.RawEmailBase64) == "" {
+		return nil
 	}
-	if req.HTMLBody == "" && req.Body != "" {
+
+	encoding := strings.ToLower(strings.TrimSpace(req.RawEmailEncoding))
+	if encoding != "" && encoding != "base64" {
+		return fmt.Errorf("unsupported raw_email_encoding %q", req.RawEmailEncoding)
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.RawEmailBase64))
+	if err != nil {
+		return fmt.Errorf("decode raw_email_base64: %w", err)
+	}
+	req.RawEmail = string(decoded)
+	return nil
+}
+
+// applyParsedBody 采用 raw MIME 解析出的正文。raw 是权威来源：解析成功后总是用
+// 解析结果覆盖客户端提交的 body/html_body。这样附件-only 或非文本邮件不会残留
+// 客户端字段，也不会把二进制内容当正文。
+func applyParsedBody(req *models.EmailRequest, parsed *decodedEmail) {
+	req.Body = parsed.TextBody
+	req.HTMLBody = parsed.HTMLBody
+	// 没有 text part 时用 HTML 作为正文，保证列表/详情 API 的 content/body 非空。
+	if req.Body == "" {
+		req.Body = parsed.HTMLBody
+	}
+	// 仅纯文本 part 需要生成展示用 HTML；HTML part 绝不进入 textToHTML。
+	if req.HTMLBody == "" && req.Body != "" && parsed.TextBody != "" {
 		req.HTMLBody = textToHTML(req.Body)
 	}
 }
@@ -118,7 +156,8 @@ func decodeOrKeep(content, encoding string) (string, error) {
 }
 
 // parseRawEmail 解析完整 MIME 邮件：外层头 + 递归 multipart + 每个 part 自己的 CTE。
-// MIME 解析或声明的编码解码失败都返回 error，不得静默降级为原文。
+// 每个文本 part 在 CTE 解码后再按自己的 charset 转为 UTF-8；MIME 解析、声明的
+// 编码或字符集解码失败都返回 error，不得静默降级为原文。
 func parseRawEmail(raw string) (*decodedEmail, error) {
 	msg, err := mail.ReadMessage(strings.NewReader(raw))
 	if err != nil {
@@ -134,6 +173,9 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 	contentType := msg.Header.Get("Content-Type")
 	if contentType == "" {
 		// 缺失 Content-Type 时按 RFC 5322 默认的单 part 纯文本处理。
+		if isAttachment(msg.Header.Get("Content-Disposition")) {
+			return parsed, nil
+		}
 		body, err := io.ReadAll(msg.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read body: %w", err)
@@ -158,11 +200,16 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 		return parsed, nil
 	}
 
+	// 单 part 附件或非文本 part 只保存元数据/raw，不生成正文。
+	if isAttachment(msg.Header.Get("Content-Disposition")) || !isTextBodyType(mediaType) {
+		return parsed, nil
+	}
+
 	body, err := io.ReadAll(msg.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
-	decoded, err := decodeOrKeep(string(body), msg.Header.Get("Content-Transfer-Encoding"))
+	decoded, err := decodeTextPart(body, msg.Header.Get("Content-Transfer-Encoding"), params["charset"])
 	if err != nil {
 		return nil, fmt.Errorf("decode body: %w", err)
 	}
@@ -175,9 +222,10 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 	return parsed, nil
 }
 
-// walkMultipart 递归遍历 multipart。每个 part 只按自己的 CTE 解码；
-// 外层 CTE 不适用于 multipart 的子 part。缺 boundary、缺少 closing boundary、
-// part 截断或解码失败都返回 error。
+// walkMultipart 递归遍历 multipart。每个 part 只按自己的 CTE 解码，再按自己的
+// charset 转换；外层 CTE 不适用于 multipart 的子 part。缺 boundary、缺少 closing
+// boundary、part 截断或解码失败都返回 error。附件（包括嵌套 multipart 附件）
+// 整棵子树跳过。
 func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) error {
 	if boundary == "" {
 		return fmt.Errorf("multipart missing boundary")
@@ -217,6 +265,10 @@ func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) erro
 			}
 			continue
 		}
+		if !isTextBodyType(partType) {
+			part.Close()
+			continue
+		}
 
 		data, readErr := io.ReadAll(part)
 		part.Close()
@@ -224,7 +276,7 @@ func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) erro
 			return fmt.Errorf("read part: %w", readErr)
 		}
 
-		decoded, err := decodeOrKeep(string(data), part.Header.Get("Content-Transfer-Encoding"))
+		decoded, err := decodeTextPart(data, part.Header.Get("Content-Transfer-Encoding"), partParams["charset"])
 		if err != nil {
 			return fmt.Errorf("decode part: %w", err)
 		}
@@ -236,6 +288,46 @@ func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) erro
 			setBodyCandidate(&parsed.TextBody, decoded)
 		}
 	}
+}
+
+// isTextBodyType 只有 text/plain 和 text/html 会作为正文；其他 text/*（如
+// text/calendar）与非 text/* 一样不进入 body/html_body。
+func isTextBodyType(mediaType string) bool {
+	return mediaType == "text/plain" || mediaType == "text/html"
+}
+
+// decodeTextPart 先按 part 自己的 Content-Transfer-Encoding 解码，再按声明的
+// charset 转为 UTF-8。charset 缺省时保持字节不变；未知 charset 返回 error。
+func decodeTextPart(data []byte, encoding, charsetLabel string) (string, error) {
+	decoded, err := decodeOrKeep(string(data), encoding)
+	if err != nil {
+		return "", err
+	}
+	return decodeCharset(decoded, charsetLabel)
+}
+
+// decodeCharset 按 MIME charset 标签把字节转为 UTF-8。UTF-8/ASCII 原样返回，
+// 避免对已正确的文本做无意义转换；未知标签由 charset.NewReaderLabel 返回错误。
+func decodeCharset(content, charsetLabel string) (string, error) {
+	label := strings.TrimSpace(charsetLabel)
+	if label == "" {
+		return content, nil
+	}
+
+	switch strings.ToLower(strings.ReplaceAll(label, "_", "-")) {
+	case "utf-8", "utf8", "us-ascii", "ascii":
+		return content, nil
+	}
+
+	reader, err := charset.NewReaderLabel(label, strings.NewReader(content))
+	if err != nil {
+		return "", fmt.Errorf("unsupported charset %q: %w", label, err)
+	}
+	decoded, err := io.ReadAll(reader)
+	if err != nil {
+		return "", fmt.Errorf("convert charset %q: %w", label, err)
+	}
+	return string(decoded), nil
 }
 
 // setBodyCandidate 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时
@@ -264,8 +356,9 @@ func normalizeStoredEmail(email *models.Email) {
 	if (email.Body == "" || email.HTMLBody == "") && strings.TrimSpace(email.RawEmail) != "" {
 		parsed, err := parseRawEmail(email.RawEmail)
 		if err != nil {
-			// 历史行可能保存了损坏或不完整的 raw；保持原样，避免整个列表/详情请求失败，
-			// 也不基于损坏的 raw 生成展示 HTML。
+			// 历史行可能保存了损坏或不完整的 raw，或声明了未知 charset；保持原样，
+			// 避免整个列表/详情请求失败，也不基于无法解析的 raw 生成展示 HTML。
+			log.Printf("normalizeStoredEmail: parse raw email %d: %v", email.ID, err)
 		} else {
 			if email.Body == "" {
 				email.Body = parsed.TextBody

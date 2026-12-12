@@ -183,6 +183,24 @@ go run main.go
 
 访问 Worker 域名，查看连接状态和健康检查结果。
 
+### 原始报文传输与版本兼容
+
+当前 Worker 以 `raw_email_base64`（并带 `raw_email_encoding: "base64"`）上传 `message.raw` 的原始字节，服务端在接收边界解码后按 MIME 解析。这样 GBK/GB2312/GB18030 等 8bit 非 UTF-8 正文不会被 Worker 端的 UTF-8 `TextDecoder` 不可逆替换为 `U+FFFD`。
+
+- 新服务端仍接受旧客户端/旧 Worker 的 `raw_email` 纯文本字段；两者同时存在时以 `raw_email_base64` 为准。
+- 服务端在接收边界把 base64 还原为原始字节后入库，`raw_email` 列仍保存原始字节（与旧行语义一致），无需新增列或前缀标记；旧行继续按 plain `raw_email` 解析。
+- 旧服务端不认识 `raw_email_base64`。因此**混合版本升级时必须先升级服务端，再升级 Worker**；先升级 Worker 会导致旧服务端收不到可解析的 raw。
+- 旧 Worker 仅上传 `raw_email`，其非 UTF-8 字节在 Worker 端已经丢失，服务端无法恢复；需要无损支持时请升级 Worker。
+- 旧 Worker 若使用“首个空行后即正文”的提取方式，不识别 multipart，会把 MIME 边界和 part 头当作正文；本仓库当前 Worker 以 raw-only 方式工作，不会恢复该旧提取逻辑。
+
+> 说明：Cloudflare Workers 真实运行时（邮件路由、`message.raw` 流式读取、`btoa`）未在本仓库 CI 中验证，上述结论来自本地 Node 测试；部署前请在 Worker 环境实测。
+
+### 字符集、附件与历史数据
+
+- 每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。未知或非法 charset 会使接收请求返回 `400`，不会静默用替换字符冒充成功。
+- 单个 `application/pdf`、`image/*` 等非文本 part，以及 `Content-Disposition: attachment`（包括 `text/*` 附件）不会进入 `body`/`html_body`，原始报文仍会保存。
+- 历史乱码只有在数据库中存在可靠原始字节/charset 元数据时，才会通过读取路径重新解析 raw 恢复；缺失这些信息的旧行不会被启发式批量改写。
+
 ---
 
 ## 📡 API 使用说明
@@ -192,6 +210,8 @@ go run main.go
 - **基础 URL**：`https://your.domain.com/api/v1`
 - **认证方式**：`Authorization: Bearer <token>` 请求头
 - **数据格式**：JSON
+
+> ⚠️ 兼容性变更：不接受 URL query 中的 `?token=` 认证。令牌放在 URL 中会泄露到访问日志、Referer 和浏览器历史，请统一使用 `Authorization` 请求头（缺失或错误均返回 `401`）。
 
 ### 邮件查询接口
 
@@ -338,9 +358,10 @@ go build -o mailcat .
 
 ### 注意事项
 
-- ✅ 数据库 SQLite 文件完全兼容，无需迁移
-- ✅ 现有 Cloudflare Worker 配置无需修改
-- ⚠️ API 认证已移除 URL 参数传 Token 的方式（安全原因），请改用 `Authorization: Bearer <token>` 请求头
+- ✅ 数据库 SQLite 文件完全兼容，无需迁移；旧行 plain `raw_email` 仍按原文解析
+- ✅ 现有 Cloudflare Worker 配置（`API_ENDPOINT`/`API_TOKEN`）无需修改
+- ⚠️ **兼容性变更**：API 认证已移除 URL 参数传 Token 的方式（`?token=` 现在返回 `401`），请改用 `Authorization: Bearer <token>` 请求头
+- ⚠️ Worker 上传格式新增 `raw_email_base64`：混合版本升级时请先升级服务端，再升级 Worker（详见 [原始报文传输与版本兼容](#原始报文传输与版本兼容)）
 
 ---
 

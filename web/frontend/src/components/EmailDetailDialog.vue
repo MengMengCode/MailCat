@@ -70,7 +70,7 @@
             <iframe
               v-if="email.html_body && email.html_body.trim()"
               class="email-html-iframe"
-              sandbox="allow-same-origin"
+              sandbox=""
               referrerpolicy="no-referrer"
               :srcdoc="email.html_body"
             ></iframe>

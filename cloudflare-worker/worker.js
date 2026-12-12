@@ -1,6 +1,17 @@
 // Cloudflare Worker 示例代码
 // 用于接收邮件并转发到Go API
 
+// 分块把字节转为二进制字符串再 base64，避免大邮件触发 String.fromCharCode
+// 参数数量上限。btoa 在 Cloudflare Workers 和 Node 测试环境均可用。
+function bytesToBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export default {
   // 处理HTTP请求
   async fetch(request, env, ctx) {
@@ -258,9 +269,11 @@ export default {
       const subject = message.headers.get('subject') || message.headers.get('Subject') || '';
       console.log('Email subject:', subject);
       
-      // 读取完整 MIME 原文。主题/正文的传输编码解码由服务端在接收边界统一完成；
-      // ForwardableEmailMessage 只有 raw/headers 等字段，没有 text()/html()。
-      let rawContent = '';
+      // 读取完整 MIME 原文。主题/正文的传输编码与字符集解码由服务端在接收边界
+      // 统一完成；ForwardableEmailMessage 只有 raw/headers 等字段，没有 text()/html()。
+      // 原始字节必须无损传输：先按字节收集，再 base64 编码，不能先经 UTF-8
+      // TextDecoder（会把 GBK 等 8bit 内容不可逆地替换为 U+FFFD）。
+      let rawBytes;
 
       try {
         const reader = message.raw.getReader();
@@ -275,15 +288,14 @@ export default {
           }
         }
 
-        const rawBytes = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0));
+        rawBytes = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0));
         let offset = 0;
         for (const chunk of chunks) {
           rawBytes.set(chunk, offset);
           offset += chunk.length;
         }
 
-        rawContent = new TextDecoder().decode(rawBytes);
-        console.log('Raw email content length:', rawContent.length);
+        console.log('Raw email byte length:', rawBytes.length);
 
       } catch (e) {
         // raw 是服务端解码的唯一来源；读取失败时不能上传空内容让邮件静默丢失。
@@ -292,13 +304,14 @@ export default {
         return;
       }
 
-      if (rawContent === '') {
+      if (rawBytes.length === 0) {
         console.error('Raw email content is empty');
         message.setReject('Raw email content is empty');
         return;
       }
 
-      // 只上传 raw_email，避免 raw 与 body/html_body 重复放大请求体积
+      // 只上传 base64 原始字节，避免 raw 与 base64 重复放大请求体积。
+      // raw_email_encoding 明确标记传输编码，服务端优先按它解码。
       const emailData = {
         from: message.from,
         to: message.to,
@@ -306,14 +319,15 @@ export default {
         body: '',
         html_body: '',
         headers: Object.fromEntries(message.headers),
-        raw_email: rawContent
+        raw_email_base64: bytesToBase64(rawBytes),
+        raw_email_encoding: 'base64'
       };
 
       console.log('Final email data:', {
         from: emailData.from,
         to: emailData.to,
         subject: emailData.subject,
-        rawEmailLength: emailData.raw_email.length,
+        rawEmailByteLength: rawBytes.length,
         headerCount: Object.keys(emailData.headers).length
       });
 

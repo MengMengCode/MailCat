@@ -79,7 +79,7 @@ test('empty raw stream rejects the email without calling the API', async (t) => 
   assert.match(message.rejected[0], /raw/i);
 });
 
-test('raw stream is uploaded as raw_email only', async (t) => {
+test('raw bytes are uploaded as base64 without UTF-8 decoding', async (t) => {
   const calls = installFetch(t);
   const raw = 'Subject: hello\r\nContent-Type: text/plain\r\n\r\nbody text';
   const message = makeMessage(readerFromChunks([new TextEncoder().encode(raw)]));
@@ -90,10 +90,31 @@ test('raw stream is uploaded as raw_email only', async (t) => {
   assert.equal(calls.length, 1);
 
   const payload = JSON.parse(calls[0].init.body);
-  assert.equal(payload.raw_email, raw);
+  assert.equal(payload.raw_email, undefined, 'raw_email must not be sent by the new worker');
+  assert.equal(payload.raw_email_encoding, 'base64');
+  assert.equal(Buffer.from(payload.raw_email_base64, 'base64').toString('utf8'), raw);
   assert.equal(payload.body, '');
   assert.equal(payload.html_body, '');
   assert.equal(payload.subject, '=?UTF-8?Q?hello?=');
   assert.equal(payload.from, 'sender@example.com');
   assert.equal(payload.to, 'receiver@example.com');
+});
+
+test('non-UTF-8 8bit raw bytes survive base64 transport', async (t) => {
+  const calls = installFetch(t);
+  // GBK 编码的“你好”：C4 E3 BA C3。经 UTF-8 TextDecoder 会变成替换字符。
+  const rawBytes = Uint8Array.from([
+    0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x54, 0x79, 0x70, 0x65, 0x3a, 0x20, // "Content-Type: "
+    0x74, 0x65, 0x78, 0x74, 0x2f, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0x0d, 0x0a, 0x0d, 0x0a, // "text/plain\r\n\r\n"
+    0xc4, 0xe3, 0xba, 0xc3
+  ]);
+  const message = makeMessage(readerFromChunks([rawBytes]));
+
+  await worker.email(message, env, {});
+
+  assert.deepEqual(message.rejected, []);
+  const payload = JSON.parse(calls[0].init.body);
+  const uploaded = Buffer.from(payload.raw_email_base64, 'base64');
+  assert.deepEqual(Array.from(uploaded), Array.from(rawBytes));
+  assert.ok(!uploaded.includes(Buffer.from([0xef, 0xbf, 0xbd])), 'raw bytes must not contain UTF-8 replacement characters');
 });
