@@ -268,6 +268,14 @@ func TestRegression3InvalidCharsetBytes(t *testing.T) {
 		{"utf8_truncated_multibyte", "text/plain; charset=UTF-8", []byte{0xE4, 0xBD}},
 		{"gb18030_invalid_second_byte", "text/plain; charset=GB18030", []byte{0x81, 0x7F}},
 		{"ascii_high_byte", "text/plain; charset=us-ascii", []byte{0x80}},
+		// 合法 U+FFFD 序列不能成为其他非法字节的挡箭牌。
+		{"gb18030_invalid_before_replacement", "text/plain; charset=GB18030", []byte{0xFF, 0x84, 0x31, 0xA4, 0x37}},
+		{"gb18030_invalid_after_replacement", "text/plain; charset=GB18030", []byte{0x84, 0x31, 0xA4, 0x37, 0xFF}},
+		{"gb18030_truncated_after_euro", "text/plain; charset=GB18030", []byte{0x80, 0x84, 0x31, 0xA4}},
+		{"utf16le_lone_surrogate_after_replacement", "text/plain; charset=UTF-16LE", []byte{0xFD, 0xFF, 0x00, 0xD8}},
+		{"utf16le_lone_surrogate_before_replacement", "text/plain; charset=UTF-16LE", []byte{0x00, 0xD8, 0xFD, 0xFF}},
+		// WHATWG 把未实现的字符集映射为 replacement，不能当作正文接受。
+		{"replacement_charset", "text/plain; charset=iso-2022-cn", []byte("hello")},
 	}
 
 	for _, test := range invalid {
@@ -312,6 +320,15 @@ func TestRegression3InvalidCharsetBytes(t *testing.T) {
 		{"gb18030_euro_0x80", "text/plain; charset=GB18030", []byte{0x80}, "€"},
 		// 合法 GB18030 可以编码 U+FFFD；能逐字节往返，必须通过。
 		{"gb18030_encoded_replacement_char", "text/plain; charset=GB18030", []byte{0x84, 0x31, 0xA4, 0x37}, "�"},
+		// 0x80（规范形式为 0xA2E3）与 U+FFFD 的规范序列是各自有效的序列，
+		// 组合后不能因为存在非规范映射就整体拒绝。
+		{"gb18030_euro_then_replacement_char", "text/plain; charset=GB18030", []byte{0x80, 0x84, 0x31, 0xA4, 0x37}, "€�"},
+		{"gb18030_replacement_char_then_euro", "text/plain; charset=GB18030", []byte{0x84, 0x31, 0xA4, 0x37, 0x80}, "�€"},
+		{"gb18030_repeated_replacement_chars", "text/plain; charset=GB18030", []byte{0x84, 0x31, 0xA4, 0x37, 0x84, 0x31, 0xA4, 0x37}, "��"},
+		{"gb18030_chinese_euro_replacement", "text/plain; charset=GB18030", []byte{0xC4, 0xE3, 0xBA, 0xC3, 0x80, 0x84, 0x31, 0xA4, 0x37}, "你好€�"},
+		// UTF-16LE 的 U+FFFD 规范编码是 0xFD 0xFF，同样必须与非法代理项区分。
+		{"utf16le_replacement_and_ascii", "text/plain; charset=UTF-16LE", []byte{0xFD, 0xFF, 0x41, 0x00}, "�A"},
+		{"utf16le_ascii_and_replacement", "text/plain; charset=UTF-16LE", []byte{0x41, 0x00, 0xFD, 0xFF}, "A�"},
 	}
 
 	for _, test := range valid {
@@ -323,7 +340,7 @@ func TestRegression3InvalidCharsetBytes(t *testing.T) {
 			if detail.Body != test.want {
 				t.Fatalf("detail body = %q, want %q", detail.Body, test.want)
 			}
-			if strings.ContainsRune(detail.Body, '�') && test.want != "�" {
+			if strings.ContainsRune(detail.Body, '�') && !strings.ContainsRune(test.want, '�') {
 				t.Errorf("detail body was replaced with U+FFFD: %q", detail.Body)
 			}
 			if again := getDetail(t, s, id); again != detail {

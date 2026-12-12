@@ -189,7 +189,7 @@ go run main.go
 
 不同版本的 Worker 上传内容不同：
 
-- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。正文在 Worker 端解码，非 UTF-8 字节已经丢失，服务端无法恢复。
+- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。该 Worker 只用 UTF-8 `TextDecoder` 读取并按空行粗略抽取正文，没有按 part 或按 `Content-Transfer-Encoding` 可靠解码；非 UTF-8 字节在读取时已丢失，服务端无法恢复。
 - 中间版本（`fdc61e4` 之后）发送 plain `raw_email` 文本：Worker 用 UTF-8 `TextDecoder` 还原字符串，非 UTF-8 字节同样已经丢失。
 - 当前版本发送 `raw_email_base64`，逐字节无损。
 

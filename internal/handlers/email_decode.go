@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/transform"
 
 	"mailcat/internal/models"
 	"mailcat/internal/utils"
@@ -336,14 +339,14 @@ func decodeTextPart(data []byte, encoding, charsetLabel string) (string, error) 
 
 // decodeCharset 按 MIME charset 标签把字节转为 UTF-8，并校验输入确实能被该
 // 字符集无损表示。UTF-8 用 utf8.ValidString 校验；US-ASCII 要求所有字节
-// < 0x80；其他编码解码后重新编码并与原始字节比较。x/text v0.9.0 的解码器
-// 对非法 GBK/GB18030 序列写入 U+FFFD 而不返回错误（见
-// encoding/simplifiedchinese/gbk.go），因此不能用 err==nil 证明无损。
+// < 0x80。其他编码在 x/text 中把非法或截断的字节替换为 U+FFFD 且不返回错误
+// （见 encoding/simplifiedchinese/gbk.go），因此解码结果不含 U+FFFD 即可证明
+// 输入有效；合法的非双射映射（如 GBK 的 0xA2E3/0xA3A0、GB18030 的 0x80）
+// 解码后不是 U+FFFD，不受影响。
 //
-// 合法的非双射映射（如 GBK 的 0xA2E3/0xA3A0、GB18030 的 0x80 重新编码后
-// 得到规范形式）不会产生 U+FFFD；重新编码不一致但解码结果不含 U+FFFD 时
-// 视为这种无损的规范形式差异而接受。含 U+FFFD 且无法逐字节往返的内容则
-// 按非法输入拒绝。
+// 解码结果含 U+FFFD 时，需要区分“非法字节的替换”和“字符集本身把 U+FFFD
+// 编码成的字节序列”（如 GB18030 的 84 31 A4 37）。后者是合法输入，不能因
+// 为同时存在其他非规范映射就整体拒绝。这里按序列逐个核对。
 func decodeCharset(content, charsetLabel string) (string, error) {
 	label := strings.TrimSpace(charsetLabel)
 	if label == "" {
@@ -372,21 +375,62 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("unsupported charset %q: %w", label, err)
 	}
+	// WHATWG 把 iso-2022-cn、hz-gb-2312 等未实现的标签映射为 replacement，
+	// 解码结果只有 U+FFFD，没有可用的文本表示，按不支持的字符集拒绝。
+	if enc == encoding.Replacement {
+		return "", fmt.Errorf("unsupported charset %q", label)
+	}
 	decoded, err := enc.NewDecoder().String(content)
 	if err != nil {
 		return "", fmt.Errorf("convert charset %q: %w", label, err)
 	}
-	reencoded, err := enc.NewEncoder().String(decoded)
-	if err != nil {
-		return "", fmt.Errorf("charset %q cannot represent decoded content: %w", label, err)
-	}
-	if reencoded == content {
+	if !strings.ContainsRune(decoded, utf8.RuneError) {
 		return decoded, nil
 	}
-	if strings.ContainsRune(decoded, utf8.RuneError) {
+
+	// 能编码 U+FFFD 的 WHATWG 字符集只有 GB18030 与 UTF-16，二者都是无状态
+	// 编码且序列最长 4 字节；其他字符集无法表示 U+FFFD，任何 U+FFFD 都来自
+	// 非法字节。因此下面按长度逐个尝试前缀是安全的，也只会处理包含 U+FFFD
+	// 的输入。
+	replacement, err := enc.NewEncoder().Bytes([]byte(string(utf8.RuneError)))
+	if err != nil || !validReplacementSequences([]byte(content), enc, replacement) {
 		return "", fmt.Errorf("content is not valid %q", label)
 	}
 	return decoded, nil
+}
+
+// validReplacementSequences 逐个识别 content 的编码序列：每个位置取第一个
+// 恰好解出一个 rune 的前缀作为该位置的序列；解出 U+FFFD 时，只有原始字节
+// 正是该字符集对 U+FFFD 的规范编码才算合法，否则就是非法或截断字节。
+// 每个位置最多尝试 4 个前缀，因此整体是线性的。
+func validReplacementSequences(content []byte, enc encoding.Encoding, replacement []byte) bool {
+	dec := enc.NewDecoder()
+	dst := make([]byte, utf8.UTFMax)
+	for pos := 0; pos < len(content); {
+		consumed := 0
+		for size := 1; size <= 4 && pos+size <= len(content); size++ {
+			dec.Reset()
+			nDst, _, err := dec.Transform(dst, content[pos:pos+size], true)
+			if err != nil && err != transform.ErrShortDst {
+				continue
+			}
+			out := dst[:nDst]
+			if utf8.RuneCount(out) != 1 {
+				continue
+			}
+			r, _ := utf8.DecodeRune(out)
+			if r == utf8.RuneError && !bytes.Equal(content[pos:pos+size], replacement) {
+				continue
+			}
+			consumed = size
+			break
+		}
+		if consumed == 0 {
+			return false
+		}
+		pos += consumed
+	}
+	return true
 }
 
 // setBodyCandidate 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时
