@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"mailcat/internal/database"
 	"mailcat/internal/models"
-	"mailcat/internal/utils"
 )
 
 type EmailHandler struct {
@@ -66,8 +65,15 @@ func (h *EmailHandler) ReceiveEmail(c *gin.Context) {
 		return
 	}
 
-	// 在接收边界完成唯一一次解码，随后入库的字段均为解码后的内容
-	decodeEmailRequest(&emailReq)
+	// 在接收边界完成唯一一次解码，随后入库的字段均为解码后的内容。
+	// 解析或解码失败必须拒绝接收，不能把不可信的原文静默入库。
+	if err := decodeEmailRequest(&emailReq); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":   "Failed to decode email",
+			"details": err.Error(),
+		})
+		return
+	}
 
 	email, err := h.db.SaveEmail(&emailReq)
 	if err != nil {
@@ -111,17 +117,19 @@ func (h *EmailHandler) GetEmails(c *gin.Context) {
 	// 清理返回字段：只返回核心字段（发件人，收件人，收件时间，主题，内容）
 	optimizedEmails := make([]gin.H, len(response.Emails))
 	for i, email := range response.Emails {
+		normalizeStoredEmail(&email)
+
 		// 清理发件人和收件人字段，移除多余的格式
 		from := cleanEmailAddress(email.From)
 		to := cleanEmailAddress(email.To)
 
 		optimizedEmails[i] = gin.H{
 			"id":          email.ID,
-			"from":        from,                              // 发件人（已清理）
-			"to":          to,                                // 收件人（已清理）
-			"received_at": email.ReceivedAt,                  // 收件时间
-			"subject":     utils.DecodeHeader(email.Subject), // 主题（兼容旧数据中的编码字）
-			"content":     email.Body,                        // 纯文本内容（入库时已解码）
+			"from":        from,             // 发件人（已清理）
+			"to":          to,               // 收件人（已清理）
+			"received_at": email.ReceivedAt, // 收件时间
+			"subject":     email.Subject,    // 主题（入库时已解码）
+			"content":     email.Body,       // 纯文本内容（入库时已解码）
 		}
 	}
 
@@ -154,6 +162,9 @@ func (h *EmailHandler) GetEmailByID(c *gin.Context) {
 		return
 	}
 
+	// 旧行可能只保存了 raw_email 或只有 html_body，读取时补齐展示字段。
+	normalizeStoredEmail(email)
+
 	// 入库时已完成解码；读取路径不再做 base64/MIME/QP 嗅探。
 	body := email.Body
 	htmlBody := email.HTMLBody
@@ -175,7 +186,7 @@ func (h *EmailHandler) GetEmailByID(c *gin.Context) {
 		"to":          to,                                // 收件人（已清理）
 		"received_at": email.ReceivedAt,                  // 收件时间
 		"created_at":  email.CreatedAt,                   // 创建时间
-		"subject":     utils.DecodeHeader(email.Subject), // 主题（兼容旧数据中的编码字）
+		"subject":     email.Subject,                     // 主题（入库时已解码）
 		"body":        body,                              // 纯文本内容（入库时已解码）
 		"html_body":   htmlBody,                          // HTML内容（仅用于详情查看）
 		"headers":     email.Headers,                     // 邮件头部信息

@@ -286,7 +286,16 @@ export default {
         console.log('Raw email content length:', rawContent.length);
 
       } catch (e) {
-        console.warn('Failed to get raw content:', e.message);
+        // raw 是服务端解码的唯一来源；读取失败时不能上传空内容让邮件静默丢失。
+        console.error('Failed to read raw email:', e.message);
+        message.setReject(`Failed to read raw email: ${e.message}`);
+        return;
+      }
+
+      if (rawContent === '') {
+        console.error('Raw email content is empty');
+        message.setReject('Raw email content is empty');
+        return;
       }
 
       // 只上传 raw_email，避免 raw 与 body/html_body 重复放大请求体积

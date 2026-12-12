@@ -157,6 +157,25 @@ func getDetail(t *testing.T, server *httptest.Server, id int) emailDetailRespons
 	return response
 }
 
+func loginAdmin(t *testing.T, server *httptest.Server) map[string]string {
+	t.Helper()
+
+	passwordHash := sha256.Sum256([]byte(testAdminPassword))
+	loginPayload := map[string]string{"password": fmt.Sprintf("%x", passwordHash)}
+	status, body := doRequest(t, http.MethodPost, server.URL+"/admin/login", map[string]string{"Content-Type": "application/json"}, loginPayload)
+	if status != http.StatusOK {
+		t.Fatalf("POST /admin/login status = %d, body = %s", status, body)
+	}
+	var loginResponse struct {
+		Session string `json:"session"`
+	}
+	if err := json.Unmarshal(body, &loginResponse); err != nil || loginResponse.Session == "" {
+		t.Fatalf("decode login response: %v (body=%s)", err, body)
+	}
+
+	return map[string]string{"X-Admin-Session": loginResponse.Session}
+}
+
 // mimeDoc 用 CRLF 拼接行，模拟真实 MIME 报文。
 func mimeDoc(lines ...string) string {
 	return strings.Join(lines, "\r\n")
@@ -211,8 +230,8 @@ func TestEmailDecoding(t *testing.T) {
 				return req
 			}(),
 			wantSubject:      "测试主题",
-			wantListContent:  "",
-			wantBody:         "",
+			wantListContent:  htmlOnlyExpected,
+			wantBody:         htmlOnlyExpected,
 			wantHTML:         htmlOnlyExpected,
 			exactHTML:        true,
 			forbidQPResidual: true,
@@ -263,8 +282,8 @@ func TestEmailDecoding(t *testing.T) {
 				"<p>=E4=B8=96=\n=E7=95=8C</p>",
 			)),
 			wantSubject:     "soft break",
-			wantListContent: "",
-			wantBody:        "",
+			wantListContent: "<p>你好</p>\r\n<p>世界</p>",
+			wantBody:        "<p>你好</p>\r\n<p>世界</p>",
 			wantHTML:        "<p>你好</p>\r\n<p>世界</p>",
 			exactHTML:       true,
 			htmlExcludes:    []string{"=<br>", "�", "=\r\n", "=\n"},
@@ -308,8 +327,8 @@ func TestEmailDecoding(t *testing.T) {
 				return req
 			}(),
 			wantSubject:      "equals only",
-			wantListContent:  "",
-			wantBody:         "",
+			wantListContent:  `<a href="/x?a=1">link</a>`,
+			wantBody:         `<a href="/x?a=1">link</a>`,
 			wantHTML:         `<a href="/x?a=1">link</a>`,
 			exactHTML:        true,
 			forbidQPResidual: true,
@@ -367,8 +386,8 @@ func TestEmailDecoding(t *testing.T) {
 				},
 			},
 			wantSubject:     "qp html body",
-			wantListContent: "",
-			wantBody:        "",
+			wantListContent: "<p>你好</p>",
+			wantBody:        "<p>你好</p>",
 			wantHTML:        "<p>你好</p>",
 			exactHTML:       true,
 			htmlExcludes:    []string{"font-family: monospace", "=E4"},
@@ -592,21 +611,8 @@ func TestAdminListUsesDecodedSubject(t *testing.T) {
 		Headers: map[string]string{"content-type": "text/plain; charset=UTF-8"},
 	})
 
-	passwordHash := sha256.Sum256([]byte(testAdminPassword))
-	loginPayload := map[string]string{"password": fmt.Sprintf("%x", passwordHash)}
-	status, body := doRequest(t, http.MethodPost, server.URL+"/admin/login", map[string]string{"Content-Type": "application/json"}, loginPayload)
-	if status != http.StatusOK {
-		t.Fatalf("POST /admin/login status = %d, body = %s", status, body)
-	}
-	var loginResponse struct {
-		Session string `json:"session"`
-	}
-	if err := json.Unmarshal(body, &loginResponse); err != nil || loginResponse.Session == "" {
-		t.Fatalf("decode login response: %v (body=%s)", err, body)
-	}
-
-	headers := map[string]string{"X-Admin-Session": loginResponse.Session}
-	status, body = doRequest(t, http.MethodGet, server.URL+"/admin/api/emails", headers, nil)
+	headers := loginAdmin(t, server)
+	status, body := doRequest(t, http.MethodGet, server.URL+"/admin/api/emails", headers, nil)
 	if status != http.StatusOK {
 		t.Fatalf("GET /admin/api/emails status = %d, body = %s", status, body)
 	}
@@ -663,5 +669,70 @@ func TestLegacyRowsAreNotSniffed(t *testing.T) {
 	detail = getDetail(t, server, qpLooking.ID)
 	if detail.Body != "a=3D b=20" {
 		t.Errorf("legacy qp-looking body = %q, want %q", detail.Body, "a=3D b=20")
+	}
+}
+
+// TestReceiveRejectsMalformedEmail 验证 MIME 解析或声明的 CTE 解码失败时返回 400，
+// 并且不会把不可信内容入库。
+func TestReceiveRejectsMalformedEmail(t *testing.T) {
+	tests := []struct {
+		name    string
+		request models.EmailRequest
+	}{
+		{
+			name:    "multipart missing closing boundary",
+			request: defaultRequest("Content-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello"),
+		},
+		{
+			name:    "multipart truncated part",
+			request: defaultRequest("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello\r\n--x"),
+		},
+		{
+			name:    "multipart missing boundary parameter",
+			request: defaultRequest("Content-Type: multipart/mixed\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello\r\n--x--"),
+		},
+		{
+			name:    "invalid base64 part",
+			request: defaultRequest("Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n!!!not-base64!!!"),
+		},
+		{
+			name:    "unknown transfer encoding",
+			request: defaultRequest("Content-Type: text/plain\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\nhello"),
+		},
+		{
+			name: "non raw invalid declared base64",
+			request: models.EmailRequest{
+				From:    "sender@example.com",
+				To:      "receiver@example.com",
+				Subject: "bad base64",
+				Body:    "!!!not-base64!!!",
+				Headers: map[string]string{
+					"content-type":              "text/plain; charset=UTF-8",
+					"content-transfer-encoding": "base64",
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server, db := newTestEnv(t)
+
+			status, body := doRequest(t, http.MethodPost, server.URL+"/api/v1/emails", apiHeaders(), test.request)
+			if status != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d, body = %s", status, http.StatusBadRequest, body)
+			}
+			if !strings.Contains(string(body), `"error":"Failed to decode email"`) {
+				t.Errorf("response body = %s, want error Failed to decode email", body)
+			}
+
+			list, err := db.GetEmails(1, 10)
+			if err != nil {
+				t.Fatalf("get emails: %v", err)
+			}
+			if list.Total != 0 {
+				t.Errorf("rejected email was stored: total = %d", list.Total)
+			}
+		})
 	}
 }
