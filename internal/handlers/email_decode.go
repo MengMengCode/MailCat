@@ -257,42 +257,35 @@ func isAttachment(disposition string) bool {
 	return strings.EqualFold(mediaType, "attachment")
 }
 
-// normalizeStoredEmail 在读取路径补齐历史行的正文，供列表、详情、管理端列表共用。
-// 只处理 body 与 html_body 都为空、但保留了完整 raw MIME 的行；已存储的内容
-// 绝不再次应用 CTE 或做编码嗅探，避免二次解码。
+// normalizeStoredEmail 在读取路径补齐历史行缺失的正文，供列表、详情、管理端列表共用。
+// raw MIME 只在 body 或 html_body 缺失时解析，且只填充空字段：已存储的内容
+// 绝不再次应用 CTE 或做编码嗅探，避免二次解码；解析失败时保持原样。
 func normalizeStoredEmail(email *models.Email) {
+	if (email.Body == "" || email.HTMLBody == "") && strings.TrimSpace(email.RawEmail) != "" {
+		parsed, err := parseRawEmail(email.RawEmail)
+		if err != nil {
+			// 历史行可能保存了损坏或不完整的 raw；保持原样，避免整个列表/详情请求失败，
+			// 也不基于损坏的 raw 生成展示 HTML。
+		} else {
+			if email.Body == "" {
+				email.Body = parsed.TextBody
+			}
+			if email.HTMLBody == "" {
+				email.HTMLBody = parsed.HTMLBody
+			}
+			if email.Subject == "" {
+				email.Subject = parsed.Subject
+			}
+			// 历史行只有纯文本正文时补一个展示用 HTML；raw 没有 text part
+			// （只有附件或只有 HTML）时不能把未知来源的 body 当纯文本包装。
+			if email.HTMLBody == "" && email.Body != "" && parsed.TextBody != "" {
+				email.HTMLBody = textToHTML(email.Body)
+			}
+		}
+	}
+
 	if email.Body == "" && email.HTMLBody != "" {
 		email.Body = email.HTMLBody
-	}
-	if email.Body != "" || email.HTMLBody != "" {
-		return
-	}
-	if strings.TrimSpace(email.RawEmail) == "" {
-		return
-	}
-
-	parsed, err := parseRawEmail(email.RawEmail)
-	if err != nil {
-		// 历史行可能保存了损坏或不完整的 raw；保持原样，避免整个列表请求失败。
-		return
-	}
-
-	switch {
-	case parsed.TextBody != "":
-		email.Body = parsed.TextBody
-		if parsed.HTMLBody != "" {
-			email.HTMLBody = parsed.HTMLBody
-		} else {
-			// 仅用于历史行的展示，原始 HTML 不会经过 textToHTML。
-			email.HTMLBody = textToHTML(parsed.TextBody)
-		}
-	case parsed.HTMLBody != "":
-		email.Body = parsed.HTMLBody
-		email.HTMLBody = parsed.HTMLBody
-	}
-
-	if email.Subject == "" {
-		email.Subject = parsed.Subject
 	}
 }
 
