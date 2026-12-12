@@ -9,8 +9,9 @@ import (
 	"mime/multipart"
 	"net/mail"
 	"strings"
+	"unicode/utf8"
 
-	"golang.org/x/net/html/charset"
+	"golang.org/x/text/encoding/htmlindex"
 
 	"mailcat/internal/models"
 	"mailcat/internal/utils"
@@ -60,36 +61,57 @@ func decodeEmailRequest(req *models.EmailRequest) error {
 	// 没有 raw MIME 时（非 Worker 客户端），仅按声明解码，不做内容嗅探。
 	contentType := headerValue(req.Headers, "content-type")
 	mediaType := ""
+	var params map[string]string
 	if contentType != "" {
-		parsedType, _, err := mime.ParseMediaType(contentType)
+		parsedType, parsedParams, err := mime.ParseMediaType(contentType)
 		if err != nil {
 			return fmt.Errorf("parse content-type %q: %w", contentType, err)
 		}
-		mediaType = parsedType
+		mediaType, params = parsedType, parsedParams
 	}
 
-	// 附件和非文本 part 不是正文，不能进入 body/html_body，也不能经过 textToHTML。
+	isMultipart := strings.HasPrefix(mediaType, "multipart/")
+
+	// 附件和非文本单 part 不是正文，不能进入 body/html_body，也不能经过
+	// textToHTML。multipart 只是容器而不是二进制正文：没有 raw 时保留客户端
+	// 提交的结构化字段，外层 CTE/charset 也不适用于这些字段。
 	if isAttachment(headerValue(req.Headers, "content-disposition")) ||
-		(mediaType != "" && !strings.HasPrefix(mediaType, "text/")) {
+		(mediaType != "" && !isMultipart && !strings.HasPrefix(mediaType, "text/")) {
 		req.Body = ""
 		req.HTMLBody = ""
 		return nil
 	}
 
-	encoding := headerValue(req.Headers, "content-transfer-encoding")
+	if !isMultipart {
+		encoding := headerValue(req.Headers, "content-transfer-encoding")
+		if encoding != "" {
+			decoded, err := decodeOrKeep(req.Body, encoding)
+			if err != nil {
+				return fmt.Errorf("decode body: %w", err)
+			}
+			req.Body = decoded
 
-	if encoding != "" && !strings.HasPrefix(mediaType, "multipart/") {
-		decoded, err := decodeOrKeep(req.Body, encoding)
-		if err != nil {
-			return fmt.Errorf("decode body: %w", err)
+			decoded, err = decodeOrKeep(req.HTMLBody, encoding)
+			if err != nil {
+				return fmt.Errorf("decode html body: %w", err)
+			}
+			req.HTMLBody = decoded
 		}
-		req.Body = decoded
 
-		decoded, err = decodeOrKeep(req.HTMLBody, encoding)
-		if err != nil {
-			return fmt.Errorf("decode html body: %w", err)
+		// 非 raw 的文本单 part 与 raw text part 走同一套 charset 转换与校验。
+		if isTextBodyType(mediaType) {
+			decoded, err := decodeCharset(req.Body, params["charset"])
+			if err != nil {
+				return fmt.Errorf("decode body charset: %w", err)
+			}
+			req.Body = decoded
+
+			decoded, err = decodeCharset(req.HTMLBody, params["charset"])
+			if err != nil {
+				return fmt.Errorf("decode html body charset: %w", err)
+			}
+			req.HTMLBody = decoded
 		}
-		req.HTMLBody = decoded
 	}
 
 	// content-type: text/html 且只提供了 body 时，解码后的内容同时属于
@@ -193,6 +215,12 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 		return nil, fmt.Errorf("parse content-type %q: %w", contentType, err)
 	}
 
+	// 顶层 multipart 自身声明为附件时，整棵 MIME 树都是附件内容：
+	// 只保存元数据/raw，不读取也不解析其子 part。
+	if isAttachment(msg.Header.Get("Content-Disposition")) {
+		return parsed, nil
+	}
+
 	if strings.HasPrefix(mediaType, "multipart/") {
 		if err := walkMultipart(msg.Body, params["boundary"], parsed); err != nil {
 			return nil, err
@@ -200,8 +228,8 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 		return parsed, nil
 	}
 
-	// 单 part 附件或非文本 part 只保存元数据/raw，不生成正文。
-	if isAttachment(msg.Header.Get("Content-Disposition")) || !isTextBodyType(mediaType) {
+	// 单 part 非文本 part 只保存元数据/raw，不生成正文。
+	if !isTextBodyType(mediaType) {
 		return parsed, nil
 	}
 
@@ -306,8 +334,16 @@ func decodeTextPart(data []byte, encoding, charsetLabel string) (string, error) 
 	return decodeCharset(decoded, charsetLabel)
 }
 
-// decodeCharset 按 MIME charset 标签把字节转为 UTF-8。UTF-8/ASCII 原样返回，
-// 避免对已正确的文本做无意义转换；未知标签由 charset.NewReaderLabel 返回错误。
+// decodeCharset 按 MIME charset 标签把字节转为 UTF-8，并校验输入确实能被该
+// 字符集无损表示。UTF-8 用 utf8.ValidString 校验；US-ASCII 要求所有字节
+// < 0x80；其他编码解码后重新编码并与原始字节比较。x/text v0.9.0 的解码器
+// 对非法 GBK/GB18030 序列写入 U+FFFD 而不返回错误（见
+// encoding/simplifiedchinese/gbk.go），因此不能用 err==nil 证明无损。
+//
+// 合法的非双射映射（如 GBK 的 0xA2E3/0xA3A0、GB18030 的 0x80 重新编码后
+// 得到规范形式）不会产生 U+FFFD；重新编码不一致但解码结果不含 U+FFFD 时
+// 视为这种无损的规范形式差异而接受。含 U+FFFD 且无法逐字节往返的内容则
+// 按非法输入拒绝。
 func decodeCharset(content, charsetLabel string) (string, error) {
 	label := strings.TrimSpace(charsetLabel)
 	if label == "" {
@@ -315,19 +351,42 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 	}
 
 	switch strings.ToLower(strings.ReplaceAll(label, "_", "-")) {
-	case "utf-8", "utf8", "us-ascii", "ascii":
+	case "utf-8", "utf8":
+		if !utf8.ValidString(content) {
+			return "", fmt.Errorf("invalid UTF-8 bytes for charset %q", label)
+		}
+		return content, nil
+	case "us-ascii", "ascii":
+		for i := 0; i < len(content); i++ {
+			if content[i] >= utf8.RuneSelf {
+				return "", fmt.Errorf("invalid US-ASCII byte 0x%02x at offset %d", content[i], i)
+			}
+		}
 		return content, nil
 	}
 
-	reader, err := charset.NewReaderLabel(label, strings.NewReader(content))
+	// 与 charset.NewReaderLabel 使用同一套 WHATWG label；这里直接取原始
+	// Encoding，避免 x/net 的 HTMLEscapeUnsupported 把不可编码的 rune
+	// 转成 HTML 转义序列而掩盖错误。
+	enc, err := htmlindex.Get(label)
 	if err != nil {
 		return "", fmt.Errorf("unsupported charset %q: %w", label, err)
 	}
-	decoded, err := io.ReadAll(reader)
+	decoded, err := enc.NewDecoder().String(content)
 	if err != nil {
 		return "", fmt.Errorf("convert charset %q: %w", label, err)
 	}
-	return string(decoded), nil
+	reencoded, err := enc.NewEncoder().String(decoded)
+	if err != nil {
+		return "", fmt.Errorf("charset %q cannot represent decoded content: %w", label, err)
+	}
+	if reencoded == content {
+		return decoded, nil
+	}
+	if strings.ContainsRune(decoded, utf8.RuneError) {
+		return "", fmt.Errorf("content is not valid %q", label)
+	}
+	return decoded, nil
 }
 
 // setBodyCandidate 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时

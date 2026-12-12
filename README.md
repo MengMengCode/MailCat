@@ -187,10 +187,18 @@ go run main.go
 
 当前 Worker 以 `raw_email_base64`（并带 `raw_email_encoding: "base64"`）上传 `message.raw` 的原始字节，服务端在接收边界解码后按 MIME 解析。这样 GBK/GB2312/GB18030 等 8bit 非 UTF-8 正文不会被 Worker 端的 UTF-8 `TextDecoder` 不可逆替换为 `U+FFFD`。
 
-- 新服务端仍接受旧客户端/旧 Worker 的 `raw_email` 纯文本字段；两者同时存在时以 `raw_email_base64` 为准。
+不同版本的 Worker 上传内容不同：
+
+- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。正文在 Worker 端解码，非 UTF-8 字节已经丢失，服务端无法恢复。
+- 中间版本（`fdc61e4` 之后）发送 plain `raw_email` 文本：Worker 用 UTF-8 `TextDecoder` 还原字符串，非 UTF-8 字节同样已经丢失。
+- 当前版本发送 `raw_email_base64`，逐字节无损。
+
+从上游 `338b217` 升级时：
+
+- **先升级服务端，再升级 Worker**。旧服务端不认识 `raw_email_base64`；先升级 Worker 会导致旧服务端收不到可解析的 raw。
+- 新服务端继续接受旧客户端提交的结构化字段：`body`/`html_body` 原样保留（包括 `Content-Type: multipart/*` 的容器），不会因为类型是容器就静默清空；只有真正的非文本单 part 或明确 `Content-Disposition: attachment` 才按附件处理。
+- 新服务端同时接受旧 Worker/中间版本 Worker 的 plain `raw_email`；两者同时存在时以 `raw_email_base64` 为准。
 - 服务端在接收边界把 base64 还原为原始字节后入库，`raw_email` 列仍保存原始字节（与旧行语义一致），无需新增列或前缀标记；旧行继续按 plain `raw_email` 解析。
-- 旧服务端不认识 `raw_email_base64`。因此**混合版本升级时必须先升级服务端，再升级 Worker**；先升级 Worker 会导致旧服务端收不到可解析的 raw。
-- 旧 Worker 仅上传 `raw_email`，其非 UTF-8 字节在 Worker 端已经丢失，服务端无法恢复；需要无损支持时请升级 Worker。
 - 旧 Worker 若使用“首个空行后即正文”的提取方式，不识别 multipart，会把 MIME 边界和 part 头当作正文；本仓库当前 Worker 以 raw-only 方式工作，不会恢复该旧提取逻辑。
 - 响应展示限制：`raw_email` 字段若包含非 UTF-8 原始字节，经 JSON 响应返回时会显示为 `U+FFFD`（JSON 字符串必须是有效 UTF-8）。这只是响应展示限制，数据库保存的原始字节、服务端解析得到的 `body`/`html_body` 均不受影响；新客户端上传请使用 `raw_email_base64`，展示请使用 `body`/`html_body`。
 
@@ -200,7 +208,7 @@ go run main.go
 
 - 每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。未知或非法 charset 会使接收请求返回 `400`，不会静默用替换字符冒充成功。
 - 单个 `application/pdf`、`image/*` 等非文本 part，以及 `Content-Disposition: attachment`（包括 `text/*` 附件）不会进入 `body`/`html_body`，原始报文仍会保存。
-- 历史乱码只有在数据库中存在可靠原始字节/charset 元数据时，才会通过读取路径重新解析 raw 恢复；缺失这些信息的旧行不会被启发式批量改写。
+- 历史乱码只有在 `body`/`html_body` 存在空栏位且数据库保存了完整 raw 时，才会在读取路径从 raw 补齐空栏位；已经存储的非空内容不会重新解码或批量改写。因此“存在 raw/charset”并不等于所有历史乱码都能恢复。
 
 ---
 
@@ -359,7 +367,8 @@ go build -o mailcat .
 
 ### 注意事项
 
-- ✅ 数据库 SQLite 文件完全兼容，无需迁移；旧行 plain `raw_email` 仍按原文解析
+- ✅ 数据库 SQLite 文件兼容，**无需手工迁移**：启动时会自动在同一个事务中执行 `PRAGMA user_version` 0→1 的主题解码迁移（已有行的 subject 会被原地更新一次，失败整体回滚）。这是“无需手工操作”，并非“没有数据迁移”
+- ✅ 旧行 plain `raw_email` 仍按原文解析
 - ✅ 现有 Cloudflare Worker 配置（`API_ENDPOINT`/`API_TOKEN`）无需修改
 - ⚠️ **兼容性变更**：API 认证已移除 URL 参数传 Token 的方式（`?token=` 现在返回 `401`），请改用 `Authorization: Bearer <token>` 请求头
 - ⚠️ Worker 上传格式新增 `raw_email_base64`：混合版本升级时请先升级服务端，再升级 Worker（详见 [原始报文传输与版本兼容](#原始报文传输与版本兼容)）
