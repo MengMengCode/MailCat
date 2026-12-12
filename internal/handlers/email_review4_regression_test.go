@@ -1,6 +1,7 @@
 package handlers_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -150,13 +151,34 @@ func TestMultipartRelatedRootSelection(t *testing.T) {
 			wantHTML: main,
 		},
 		{
-			// start 指向附件时不作为根，回退到首 part（这里是资源正文）。
-			name: "attachment_subtree_not_selected",
+			// start 指向附件时，根身份已确定但该根不可展示：正文为空，
+			// 不回退到首 part 的资源正文。
+			name: "declared_attachment_root_stays_empty",
 			raw: "Content-Type: multipart/related; boundary=b; start=\"<main>\"\r\n\r\n" +
 				"--b\r\nContent-Type: text/html\r\n\r\n" + resource + "\r\n" +
 				"--b\r\nContent-Type: text/html\r\nContent-ID: <main>\r\nContent-Disposition: attachment\r\n\r\n" + main + "\r\n--b--\r\n",
-			wantBody: resource,
-			wantHTML: resource,
+			wantBody: "",
+			wantHTML: "",
+		},
+		{
+			// start 指向非文本 part 时同样保持空正文，不回退资源。
+			name: "declared_nontext_root_stays_empty",
+			raw: "Content-Type: multipart/related; boundary=b; start=\"<main>\"\r\n\r\n" +
+				"--b\r\nContent-Type: text/html\r\n\r\n" + resource + "\r\n" +
+				"--b\r\nContent-Type: application/pdf\r\nContent-ID: <main>\r\n\r\n%PDF-1.4\r\n--b--\r\n",
+			wantBody: "",
+			wantHTML: "",
+		},
+		{
+			// 嵌套 related 中命中附件根时，内层根身份仍然生效，保持空正文。
+			name: "nested_declared_attachment_root_stays_empty",
+			raw: "Content-Type: multipart/mixed; boundary=m\r\n\r\n" +
+				"--m\r\nContent-Type: multipart/related; boundary=r; start=\"<main>\"\r\n\r\n" +
+				"--r\r\nContent-Type: text/html\r\n\r\n" + resource + "\r\n" +
+				"--r\r\nContent-Type: text/html\r\nContent-ID: <main>\r\nContent-Disposition: attachment\r\n\r\n" + main + "\r\n--r--\r\n" +
+				"--m--\r\n",
+			wantBody: "",
+			wantHTML: "",
 		},
 	}
 
@@ -167,6 +189,25 @@ func TestMultipartRelatedRootSelection(t *testing.T) {
 			detail := getDetail(t, s, id)
 			if detail.Body != test.wantBody || detail.HTMLBody != test.wantHTML {
 				t.Fatalf("body=%q html=%q, want body=%q html=%q", detail.Body, detail.HTMLBody, test.wantBody, test.wantHTML)
+			}
+			if got := getList(t, s).Emails[0].Content; got != test.wantBody {
+				t.Errorf("list content = %q, want %q", got, test.wantBody)
+			}
+
+			headers := loginAdmin(t, s)
+			status, body := doRequest(t, http.MethodGet, s.URL+"/admin/api/emails", headers, nil)
+			if status != http.StatusOK {
+				t.Fatalf("GET /admin/api/emails status = %d, body = %s", status, body)
+			}
+			var admin adminEmailListResponse
+			if err := json.Unmarshal(body, &admin); err != nil {
+				t.Fatalf("decode admin list response: %v (body=%s)", err, body)
+			}
+			if len(admin.Emails) != 1 {
+				t.Fatalf("admin list returned %d emails, want 1", len(admin.Emails))
+			}
+			if admin.Emails[0].Body != test.wantBody || admin.Emails[0].HTMLBody != test.wantHTML {
+				t.Errorf("admin body=%q html=%q, want body=%q html=%q", admin.Emails[0].Body, admin.Emails[0].HTMLBody, test.wantBody, test.wantHTML)
 			}
 		})
 	}

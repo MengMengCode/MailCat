@@ -237,7 +237,8 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 // multipart/related 按 start 参数选择的根 part 作为正文来源：start 与某个直接
 // 子 part 的 Content-ID 匹配时使用该 part（子 part 是 multipart 时使用其递归
 // 结果），没有 start 时取第一个子 part；声明了 start 但找不到匹配时同样回退到
-// 第一个子 part。资源子 part（图片、CSS 等）不会作为正文的替代内容。
+// 第一个子 part。根的身份只由 start/Content-ID 决定，与它能否作为正文展示无关：
+// 命中的根若是附件或非文本 part，正文保持为空，绝不回退到资源子 part。
 func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *decodedEmail) error {
 	if boundary == "" {
 		return fmt.Errorf("multipart missing boundary")
@@ -283,9 +284,7 @@ func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *
 		if first == nil {
 			first = partResult
 		}
-		if root == nil && startID != "" && contentID == startID &&
-			!isAttachment(part.Header.Get("Content-Disposition")) &&
-			(isTextBodyType(partType) || strings.HasPrefix(partType, "multipart/")) {
+		if root == nil && startID != "" && contentID == startID {
 			root = partResult
 		}
 	}
