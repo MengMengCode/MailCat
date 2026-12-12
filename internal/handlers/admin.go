@@ -297,6 +297,11 @@ func (h *AdminHandler) GetAdminEmails(c *gin.Context) {
 		return
 	}
 
+	// 与公开列表/详情使用同一套历史行归一化；主题已在入库或迁移时解码。
+	for i := range response.Emails {
+		normalizeStoredEmail(&response.Emails[i])
+	}
+
 	c.JSON(http.StatusOK, response)
 }
 

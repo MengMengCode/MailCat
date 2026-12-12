@@ -6,9 +6,14 @@ import (
 	"fmt"
 	"time"
 
-	"mailcat/internal/models"
 	_ "github.com/mattn/go-sqlite3"
+
+	"mailcat/internal/models"
+	"mailcat/internal/utils"
 )
+
+// schemaVersion 是当前数据库 schema/数据迁移版本，记录在 PRAGMA user_version 中。
+const schemaVersion = 1
 
 type DB struct {
 	conn *sql.DB
@@ -23,6 +28,9 @@ func NewDB(dbPath string) (*DB, error) {
 	db := &DB{conn: conn}
 	if err := db.createTables(); err != nil {
 		return nil, fmt.Errorf("failed to create tables: %w", err)
+	}
+	if err := db.migrate(); err != nil {
+		return nil, fmt.Errorf("failed to migrate database: %w", err)
 	}
 
 	return db, nil
@@ -57,6 +65,74 @@ func (db *DB) createTables() error {
 	alterQuery := `ALTER TABLE emails ADD COLUMN raw_email TEXT;`
 	db.conn.Exec(alterQuery) // 忽略错误，因为列可能已存在
 
+	return nil
+}
+
+// migrate 执行一次性数据迁移：旧版本在读取路径解码主题，现已改为只在接收边界
+// 解码，因此升级时需要对已有行解码一次。数据修改与 user_version 写入在同一
+// 事务中提交：崩溃则整体回滚，不会出现“已解码但版本未推进”导致二次解码。
+func (db *DB) migrate() error {
+	var version int
+	if err := db.conn.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+	if version >= schemaVersion {
+		return nil
+	}
+
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	type subjectFix struct {
+		id      int
+		subject string
+	}
+
+	rows, err := tx.Query("SELECT id, COALESCE(subject, '') FROM emails")
+	if err != nil {
+		return fmt.Errorf("query email subjects: %w", err)
+	}
+	var fixes []subjectFix
+	for rows.Next() {
+		var fix subjectFix
+		if err := rows.Scan(&fix.id, &fix.subject); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan email subject: %w", err)
+		}
+		if decoded := utils.DecodeHeader(fix.subject); decoded != fix.subject {
+			fix.subject = decoded
+			fixes = append(fixes, fix)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate email subjects: %w", err)
+	}
+	rows.Close()
+
+	if len(fixes) > 0 {
+		stmt, err := tx.Prepare("UPDATE emails SET subject = ? WHERE id = ?")
+		if err != nil {
+			return fmt.Errorf("prepare subject update: %w", err)
+		}
+		defer stmt.Close()
+		for _, fix := range fixes {
+			if _, err := stmt.Exec(fix.subject, fix.id); err != nil {
+				return fmt.Errorf("update subject %d: %w", fix.id, err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return fmt.Errorf("write user_version: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration: %w", err)
+	}
 	return nil
 }
 

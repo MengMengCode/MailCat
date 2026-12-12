@@ -55,7 +55,7 @@ MailCat 是一个基于 **Go + Vue.js** 的现代化邮件接收与管理系统�
 | **登录速率限制** | 5 次失败后锁定 15 分钟，防暴力破解 |
 | **XSS 防护** | 邮件 HTML 使用 `sandbox` iframe 渲染，隔离恶意脚本 |
 | **安全响应头** | 自动添加 `X-Content-Type-Options`、`X-Frame-Options`、`X-XSS-Protection` 等 |
-| **请求体限制** | 10MB 请求体大小限制，防止 DoS 攻击 |
+| **请求体限制** | 10MiB 请求体大小限制（固定长度与 chunked 未知长度均完整校验），防止 DoS 攻击 |
 | **CORS 收紧** | 默认禁止跨域请求 |
 | **API Token 脱敏** | 管理面板仅显示脱敏后的 Token |
 
@@ -183,6 +183,36 @@ go run main.go
 
 访问 Worker 域名，查看连接状态和健康检查结果。
 
+### 原始报文传输与版本兼容
+
+当前 Worker 以 `raw_email_base64`（并带 `raw_email_encoding: "base64"`）上传 `message.raw` 的原始字节，服务端在接收边界解码后按 MIME 解析。这样 GBK/GB2312/GB18030 等 8bit 非 UTF-8 正文不会被 Worker 端的 UTF-8 `TextDecoder` 不可逆替换为 `U+FFFD`。
+
+不同版本的 Worker 上传内容不同：
+
+- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。该 Worker 调用了 Cloudflare Email Workers 未提供的 `message.text()`/`message.html()`；实际运行会进入回退分支，把 `message.raw` 按 UTF-8 `TextDecoder` 读取后按空行粗略抽取，没有按 part 或按 `Content-Transfer-Encoding` 解码；非 UTF-8 字节在读取时已丢失，服务端无法恢复。
+- 中间版本（`fdc61e4` 之后）发送 plain `raw_email` 文本：Worker 用 UTF-8 `TextDecoder` 还原字符串，非 UTF-8 字节同样已经丢失。
+- 当前版本发送 `raw_email_base64`，逐字节无损。
+
+从上游 `338b217` 升级时：
+
+- **先升级服务端，再升级 Worker**。旧服务端不认识 `raw_email_base64`；先升级 Worker 会导致旧服务端收不到可解析的 raw。
+- 新服务端继续接受旧客户端提交的结构化字段，但把它们视为**已经解码的 Unicode 文本**：`body`/`html_body` 原样保留（包括 `Content-Type: multipart/*` 的容器），不会因为类型是容器就静默清空，也不会再按原始邮件 headers 里的 `Content-Transfer-Encoding`/`charset` 二次解码；只有真正的非文本单 part 或明确 `Content-Disposition: attachment` 才按附件处理。依赖服务端解码结构化字段的客户端应改发 `raw_email` 或 `raw_email_base64`。
+- 新服务端同时接受旧 Worker/中间版本 Worker 的 plain `raw_email`；两者同时存在时以 `raw_email_base64` 为准。
+- 服务端在接收边界把 base64 还原为原始字节后入库，`raw_email` 列仍保存原始字节（与旧行语义一致），无需新增列或前缀标记；旧行继续按 plain `raw_email` 解析。
+- 旧 Worker 若使用“首个空行后即正文”的提取方式，不识别 multipart，会把 MIME 边界和 part 头当作正文；本仓库当前 Worker 以 raw-only 方式工作，不会恢复该旧提取逻辑。
+- 混合版本期间编码质量不作保证：先升级服务端再升级 Worker 可以避免新协议在旧服务端上丢失 raw，但旧 Worker 的结构化提取仍会丢失非 UTF-8 字节。
+- 请求体大小：服务端限制 10MiB，并在进入业务处理前校验完整请求体：声明 `Content-Length` 的请求提前检查，未知长度（chunked）请求有界读取后检查，超限均返回 413。base64 会带来约 1/3 的体积增长，因此可接收的原始邮件上限明显低于 10MiB；一个 8MiB 的原始邮件样本会在服务端被 413 拒收。约 7.5MiB 只是按编码开销估算的近似值，不是保证值。
+- 响应展示限制：`raw_email` 字段若包含非 UTF-8 原始字节，经 JSON 响应返回时会显示为 `U+FFFD`（JSON 字符串必须是有效 UTF-8）。这只是响应展示限制，数据库保存的原始字节、服务端解析得到的 `body`/`html_body` 均不受影响；新客户端上传请使用 `raw_email_base64`，展示请使用 `body`/`html_body`。
+
+> 说明：Cloudflare Workers 真实运行时（邮件路由、`message.raw` 流式读取、`btoa`）未在本仓库 CI 中验证，上述结论来自本地 Node 测试；部署前请在 Worker 环境实测。
+
+### 字符集、附件与历史数据
+
+- 原始报文中的每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。声明了且受支持的 charset 下，非法或截断字节会使接收请求返回 `400`，不会静默用替换字符冒充成功；未知 charset 也返回 `400`。没有 raw 的结构化 `body`/`html_body` 不做这类解码（见上文契约）。
+- 未声明 charset 时保持原字节兼容策略：不猜测编码、按原字节保存。若字节不是有效 UTF-8，JSON 响应中的该字段可能显示为 `U+FFFD`，但数据库内容不变。
+- 单个 `application/pdf`、`image/*` 等非文本 part，以及 `Content-Disposition: attachment`（包括 `text/*` 附件）不会进入 `body`/`html_body`，原始报文仍会保存。
+- 历史乱码只有在 `body`/`html_body` 存在空栏位且数据库保存了完整 raw 时，才会在读取路径从 raw 补齐空栏位；已经存储的非空内容不会重新解码或批量改写。因此“存在 raw/charset”并不等于所有历史乱码都能恢复。
+
 ---
 
 ## 📡 API 使用说明
@@ -192,6 +222,8 @@ go run main.go
 - **基础 URL**：`https://your.domain.com/api/v1`
 - **认证方式**：`Authorization: Bearer <token>` 请求头
 - **数据格式**：JSON
+
+> ⚠️ 兼容性变更：不接受 URL query 中的 `?token=` 认证。令牌放在 URL 中会泄露到访问日志、Referer 和浏览器历史，请统一使用 `Authorization` 请求头（缺失或错误均返回 `401`）。
 
 ### 邮件查询接口
 
@@ -338,9 +370,11 @@ go build -o mailcat .
 
 ### 注意事项
 
-- ✅ 数据库 SQLite 文件完全兼容，无需迁移
-- ✅ 现有 Cloudflare Worker 配置无需修改
-- ⚠️ API 认证已移除 URL 参数传 Token 的方式（安全原因），请改用 `Authorization: Bearer <token>` 请求头
+- ✅ 数据库 SQLite 文件兼容，**无需手工迁移**：启动时会自动在同一个事务中执行 `PRAGMA user_version` 0→1 的主题解码迁移（已有行的 subject 会被原地更新一次，失败整体回滚）。这是“无需手工操作”，并非“没有数据迁移”
+- ✅ 旧行 plain `raw_email` 仍按原文解析
+- ✅ 现有 Cloudflare Worker 配置（`API_ENDPOINT`/`API_TOKEN`）无需修改
+- ⚠️ **兼容性变更**：API 认证已移除 URL 参数传 Token 的方式（`?token=` 现在返回 `401`），请改用 `Authorization: Bearer <token>` 请求头
+- ⚠️ Worker 上传格式新增 `raw_email_base64`：混合版本升级时请先升级服务端，再升级 Worker（详见 [原始报文传输与版本兼容](#原始报文传输与版本兼容)）
 
 ---
 
