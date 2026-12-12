@@ -192,6 +192,7 @@ go run main.go
 - 旧服务端不认识 `raw_email_base64`。因此**混合版本升级时必须先升级服务端，再升级 Worker**；先升级 Worker 会导致旧服务端收不到可解析的 raw。
 - 旧 Worker 仅上传 `raw_email`，其非 UTF-8 字节在 Worker 端已经丢失，服务端无法恢复；需要无损支持时请升级 Worker。
 - 旧 Worker 若使用“首个空行后即正文”的提取方式，不识别 multipart，会把 MIME 边界和 part 头当作正文；本仓库当前 Worker 以 raw-only 方式工作，不会恢复该旧提取逻辑。
+- 响应展示限制：`raw_email` 字段若包含非 UTF-8 原始字节，经 JSON 响应返回时会显示为 `U+FFFD`（JSON 字符串必须是有效 UTF-8）。这只是响应展示限制，数据库保存的原始字节、服务端解析得到的 `body`/`html_body` 均不受影响；新客户端上传请使用 `raw_email_base64`，展示请使用 `body`/`html_body`。
 
 > 说明：Cloudflare Workers 真实运行时（邮件路由、`message.raw` 流式读取、`btoa`）未在本仓库 CI 中验证，上述结论来自本地 Node 测试；部署前请在 Worker 环境实测。
 
