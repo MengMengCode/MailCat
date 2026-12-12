@@ -53,3 +53,50 @@ test('compiled template keeps an empty sandbox', () => {
   assert.doesNotMatch(code, /allow-same-origin/)
   assert.doesNotMatch(code, /allow-scripts/)
 })
+
+function findByClass(node, className) {
+  if (!node) return null
+  if (node.type === 1) {
+    const cls = node.props.find((prop) => prop.name === 'class')
+    const value = cls?.value?.content ?? ''
+    if (value.split(/\s+/).includes(className)) return node
+  }
+  for (const child of node.children || []) {
+    const found = findByClass(child, className)
+    if (found) return found
+  }
+  return null
+}
+
+function hasVHtml(node) {
+  if (!node) return false
+  if (node.type === 1 && node.props.some((prop) => prop.name === 'html' || prop.name === 'v-html')) return true
+  return (node.children || []).some(hasVHtml)
+}
+
+test('plain text body falls back to escaped interpolation when html_body is empty', () => {
+  const fallback = findByClass(descriptor.template.ast, 'email-text-fallback')
+  assert.ok(fallback, 'EmailDetailDialog must render a text fallback for body-only emails')
+  assert.equal(fallback.tag, 'pre', 'fallback must preserve whitespace')
+
+  const interpolation = (fallback.children || []).find((child) => child.type === 5)
+  assert.ok(interpolation, 'fallback must use text interpolation')
+  assert.match(interpolation.content.content, /email\.body/)
+
+  assert.equal(hasVHtml(descriptor.template.ast), false, 'component must not use v-html')
+
+  const { code, errors: templateErrors } = compileTemplate({
+    source: descriptor.template.content,
+    filename,
+    id: 'email-detail-dialog'
+  })
+  assert.deepEqual(templateErrors, [])
+  assert.match(code, /toDisplayString\([^)]*email\.body\)/, 'body must be escaped via toDisplayString')
+  assert.doesNotMatch(code, /innerHTML/)
+
+  // HTML 正常路径仍通过 srcdoc 渲染 sandbox iframe。
+  const iframe = findElement(descriptor.template.ast, 'iframe')
+  const srcdoc = iframe.props.find((prop) => prop.name === 'srcdoc' || prop.arg?.content === 'srcdoc')
+  assert.ok(srcdoc, 'iframe must keep srcdoc binding')
+  assert.match(srcdoc.exp?.content ?? srcdoc.value?.content ?? '', /email\.html_body/)
+})

@@ -11,7 +11,7 @@ import (
 )
 
 // 以下用例来自第三轮独立审查以及随之补充的边界，覆盖接收边界的容器、
-// 非 raw charset、根附件与非法字符集字节。函数名刻意不与审查 overlay
+// raw part charset、根附件与非法字符集字节。函数名刻意不与审查 overlay
 // 中的 TestReview* 重名，便于 overlay 与正式回归同时编译执行。
 
 // rawBase64Request 用 base64 传输任意原始字节：JSON 字符串无法承载非法 UTF-8。
@@ -111,61 +111,48 @@ func TestRegression3MultipartContainerPreservesBody(t *testing.T) {
 	}
 }
 
-// TestRegression3NonRawCharset 验证非 raw 单 part 在 CTE 解码后按声明 charset
-// 转为 UTF-8，未知 charset 返回 400，UTF-8/ASCII 保持不变。
-func TestRegression3NonRawCharset(t *testing.T) {
+// TestRawPartCharsetDecoding 验证没有结构化字段的原始报文按每个 part 声明的
+// CTE/charset 解码，未知 charset 返回 400。结构化 JSON 的 body/html_body
+// 不再做这类解码（见 TestStructuredBodyIsDecodedUnicode）。
+func TestRawPartCharsetDecoding(t *testing.T) {
 	tests := []struct {
-		name        string
-		contentType string
-		cte         string
-		body        string
-		wantBody    string
-		wantHTML    string
+		name     string
+		raw      string
+		wantBody string
+		wantHTML string
 	}{
 		{
-			name:        "plain_gbk_quoted_printable",
-			contentType: "text/plain; charset=GBK",
-			cte:         "quoted-printable",
-			body:        "=C4=E3=BA=C3",
-			wantBody:    "你好",
+			name:     "plain_gbk_quoted_printable",
+			raw:      "Content-Type: text/plain; charset=GBK\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=C4=E3=BA=C3",
+			wantBody: "你好",
 		},
 		{
-			name:        "html_gbk_quoted_printable",
-			contentType: "text/html; charset=GBK",
-			cte:         "quoted-printable",
-			body:        "<p>=C4=E3=BA=C3</p>",
-			wantBody:    "<p>你好</p>",
-			wantHTML:    "<p>你好</p>",
+			name:     "html_gbk_quoted_printable",
+			raw:      "Content-Type: text/html; charset=GBK\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>=C4=E3=BA=C3</p>",
+			wantBody: "<p>你好</p>",
+			wantHTML: "<p>你好</p>",
 		},
 		{
-			name:        "utf8_unchanged",
-			contentType: "text/plain; charset=UTF-8",
-			body:        "你好",
-			wantBody:    "你好",
+			name:     "plain_gbk_base64",
+			raw:      "Content-Type: text/plain; charset=GBK\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString(gbkNiHao),
+			wantBody: "你好",
 		},
 		{
-			name:        "ascii_unchanged",
-			contentType: "text/plain; charset=us-ascii",
-			cte:         "7bit",
-			body:        "plain ascii",
-			wantBody:    "plain ascii",
+			name:     "utf8_unchanged",
+			raw:      "Content-Type: text/plain; charset=UTF-8\r\n\r\n你好",
+			wantBody: "你好",
+		},
+		{
+			name:     "ascii_unchanged",
+			raw:      "Content-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 7bit\r\n\r\nplain ascii",
+			wantBody: "plain ascii",
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			s, _ := newTestEnv(t)
-			req := models.EmailRequest{
-				From:    "sender@example.com",
-				To:      "receiver@example.com",
-				Body:    test.body,
-				Headers: map[string]string{"content-type": test.contentType},
-			}
-			if test.cte != "" {
-				req.Headers["content-transfer-encoding"] = test.cte
-			}
-
-			id := createEmail(t, s, req)
+			id := createEmail(t, s, defaultRequest(test.raw))
 			detail := getDetail(t, s, id)
 			if detail.Body != test.wantBody {
 				t.Fatalf("detail body = %q, want %q", detail.Body, test.wantBody)
@@ -184,15 +171,8 @@ func TestRegression3NonRawCharset(t *testing.T) {
 
 	t.Run("unknown_charset_rejected", func(t *testing.T) {
 		s, db := newTestEnv(t)
-		req := models.EmailRequest{
-			From: "sender@example.com",
-			To:   "receiver@example.com",
-			Body: "hello",
-			Headers: map[string]string{
-				"content-type": "text/plain; charset=x-unknown",
-			},
-		}
-		status, body := doRequest(t, http.MethodPost, s.URL+"/api/v1/emails", apiHeaders(), req)
+		raw := "Content-Type: text/plain; charset=x-unknown\r\n\r\nhello"
+		status, body := doRequest(t, http.MethodPost, s.URL+"/api/v1/emails", apiHeaders(), defaultRequest(raw))
 		if status != http.StatusBadRequest {
 			t.Fatalf("status = %d, want %d: %s", status, http.StatusBadRequest, body)
 		}

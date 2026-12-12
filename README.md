@@ -189,24 +189,27 @@ go run main.go
 
 不同版本的 Worker 上传内容不同：
 
-- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。该 Worker 只用 UTF-8 `TextDecoder` 读取并按空行粗略抽取正文，没有按 part 或按 `Content-Transfer-Encoding` 可靠解码；非 UTF-8 字节在读取时已丢失，服务端无法恢复。
+- 上游 `338b217` 的 Worker **不上传 `raw_email`**，它发送 `body`/`html_body` 结构化字段。该 Worker 调用了 Cloudflare Email Workers 未提供的 `message.text()`/`message.html()`；实际运行会进入回退分支，把 `message.raw` 按 UTF-8 `TextDecoder` 读取后按空行粗略抽取，没有按 part 或按 `Content-Transfer-Encoding` 解码；非 UTF-8 字节在读取时已丢失，服务端无法恢复。
 - 中间版本（`fdc61e4` 之后）发送 plain `raw_email` 文本：Worker 用 UTF-8 `TextDecoder` 还原字符串，非 UTF-8 字节同样已经丢失。
 - 当前版本发送 `raw_email_base64`，逐字节无损。
 
 从上游 `338b217` 升级时：
 
 - **先升级服务端，再升级 Worker**。旧服务端不认识 `raw_email_base64`；先升级 Worker 会导致旧服务端收不到可解析的 raw。
-- 新服务端继续接受旧客户端提交的结构化字段：`body`/`html_body` 原样保留（包括 `Content-Type: multipart/*` 的容器），不会因为类型是容器就静默清空；只有真正的非文本单 part 或明确 `Content-Disposition: attachment` 才按附件处理。
+- 新服务端继续接受旧客户端提交的结构化字段，但把它们视为**已经解码的 Unicode 文本**：`body`/`html_body` 原样保留（包括 `Content-Type: multipart/*` 的容器），不会因为类型是容器就静默清空，也不会再按原始邮件 headers 里的 `Content-Transfer-Encoding`/`charset` 二次解码；只有真正的非文本单 part 或明确 `Content-Disposition: attachment` 才按附件处理。依赖服务端解码结构化字段的客户端应改发 `raw_email` 或 `raw_email_base64`。
 - 新服务端同时接受旧 Worker/中间版本 Worker 的 plain `raw_email`；两者同时存在时以 `raw_email_base64` 为准。
 - 服务端在接收边界把 base64 还原为原始字节后入库，`raw_email` 列仍保存原始字节（与旧行语义一致），无需新增列或前缀标记；旧行继续按 plain `raw_email` 解析。
 - 旧 Worker 若使用“首个空行后即正文”的提取方式，不识别 multipart，会把 MIME 边界和 part 头当作正文；本仓库当前 Worker 以 raw-only 方式工作，不会恢复该旧提取逻辑。
+- 混合版本期间编码质量不作保证：先升级服务端再升级 Worker 可以避免新协议在旧服务端上丢失 raw，但旧 Worker 的结构化提取仍会丢失非 UTF-8 字节。
+- 请求体大小：服务端限制 10MiB。base64 会带来约 1/3 的体积增长，因此可接收的原始邮件上限明显低于 10MiB；一个 8MiB 的原始邮件样本会在服务端被 413 拒收。约 7.5MiB 只是按编码开销估算的近似值，不是保证值。
 - 响应展示限制：`raw_email` 字段若包含非 UTF-8 原始字节，经 JSON 响应返回时会显示为 `U+FFFD`（JSON 字符串必须是有效 UTF-8）。这只是响应展示限制，数据库保存的原始字节、服务端解析得到的 `body`/`html_body` 均不受影响；新客户端上传请使用 `raw_email_base64`，展示请使用 `body`/`html_body`。
 
 > 说明：Cloudflare Workers 真实运行时（邮件路由、`message.raw` 流式读取、`btoa`）未在本仓库 CI 中验证，上述结论来自本地 Node 测试；部署前请在 Worker 环境实测。
 
 ### 字符集、附件与历史数据
 
-- 每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。未知或非法 charset 会使接收请求返回 `400`，不会静默用替换字符冒充成功。
+- 原始报文中的每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。声明了且受支持的 charset 下，非法或截断字节会使接收请求返回 `400`，不会静默用替换字符冒充成功；未知 charset 也返回 `400`。没有 raw 的结构化 `body`/`html_body` 不做这类解码（见上文契约）。
+- 未声明 charset 时保持原字节兼容策略：不猜测编码、按原字节保存。若字节不是有效 UTF-8，JSON 响应中的该字段可能显示为 `U+FFFD`，但数据库内容不变。
 - 单个 `application/pdf`、`image/*` 等非文本 part，以及 `Content-Disposition: attachment`（包括 `text/*` 附件）不会进入 `body`/`html_body`，原始报文仍会保存。
 - 历史乱码只有在 `body`/`html_body` 存在空栏位且数据库保存了完整 raw 时，才会在读取路径从 raw 补齐空栏位；已经存储的非空内容不会重新解码或批量改写。因此“存在 raw/charset”并不等于所有历史乱码都能恢复。
 

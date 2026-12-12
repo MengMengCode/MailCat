@@ -74,6 +74,8 @@
               referrerpolicy="no-referrer"
               :srcdoc="email.html_body"
             ></iframe>
+            <!-- 只有纯文本正文时按文本插值展示：不使用 v-html，也不做内容嗅探。 -->
+            <pre v-else-if="email.body" class="email-text-fallback">{{ email.body }}</pre>
             <div v-else class="empty-content">
               <i class="pi pi-info-circle"></i>
               <p>此邮件没有HTML内容</p>
@@ -334,6 +336,22 @@ export default {
   border: none;
   border-radius: 0 0 var(--radius-large) var(--radius-large);
   background: #fff;
+}
+
+.email-text-fallback {
+  margin: 0;
+  background: var(--background-secondary);
+  border: none;
+  border-radius: 0 0 var(--radius-large) var(--radius-large);
+  padding: var(--spacing-lg);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  max-height: 450px;
+  overflow: auto;
 }
 
 .email-text-content,

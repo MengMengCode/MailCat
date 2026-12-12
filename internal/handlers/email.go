@@ -298,15 +298,35 @@ func isHTTPURL(value string) bool {
 
 // trimURLTrailingPunctuation 把 URL 末尾的常见标点从链接中剥离：句号、逗号等
 // 总是剥离；右括号只有在 URL 内没有对应左括号时才剥离，保留成对括号内的路径。
+// 括号计数只统计一次，剥离时递减，避免对每个尾部字符重新扫描整个 URL。
 func trimURLTrailingPunctuation(url string) (string, string) {
+	if url == "" {
+		return "", ""
+	}
+	var counts [256]int
+	for i := 0; i < len(url); i++ {
+		counts[url[i]]++
+	}
+
 	end := len(url)
 	for end > 0 {
-		switch url[end-1] {
+		c := url[end-1]
+		switch c {
 		case '.', ',', ';', ':', '!', '?', '\'', '"':
+			counts[c]--
 			end--
 		case ')', ']', '}':
-			open := map[byte]byte{')': '(', ']': '[', '}': '{'}[url[end-1]]
-			if strings.Count(url[:end], string(url[end-1])) > strings.Count(url[:end], string(open)) {
+			var open byte
+			switch c {
+			case ')':
+				open = '('
+			case ']':
+				open = '['
+			default:
+				open = '{'
+			}
+			if counts[c] > counts[open] {
+				counts[c]--
 				end--
 			} else {
 				return url[:end], url[end:]

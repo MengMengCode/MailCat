@@ -356,35 +356,36 @@ func TestEmailDecoding(t *testing.T) {
 			htmlExcludes:    []string{"a= b= "},
 		},
 		{
-			name: "non raw declared quoted printable plain text",
+			// 结构化 body 是已解码的 Unicode 文本：headers 里的 CTE 不适用于它，
+			// 字面 =3D/=20 必须原样保留，不能再解码一次。
+			name: "structured literal quoted printable stays literal",
 			request: models.EmailRequest{
 				From:    "sender@example.com",
 				To:      "receiver@example.com",
 				Subject: "declared qp",
-				Body:    "a=3D3Db",
+				Body:    "a=3D3Db a=3D b=20",
 				Headers: map[string]string{
 					"content-type":              "text/plain; charset=UTF-8",
 					"content-transfer-encoding": "quoted-printable",
 				},
 			},
 			wantSubject:     "declared qp",
-			wantListContent: "a=3Db",
-			wantBody:        "a=3Db",
-			htmlContains:    []string{"a=3Db"},
-			htmlExcludes:    []string{"a=3D3Db"},
+			wantListContent: "a=3D3Db a=3D b=20",
+			wantBody:        "a=3D3Db a=3D b=20",
+			htmlContains:    []string{"a=3D3Db a=3D b=20"},
+			htmlExcludes:    []string{"a=3Db a= b= "},
 		},
 		{
-			name: "non raw quoted printable html in body",
-			request: models.EmailRequest{
-				From:    "sender@example.com",
-				To:      "receiver@example.com",
-				Subject: "qp html body",
-				Body:    "<p>=E4=BD=A0=E5=A5=BD</p>",
-				Headers: map[string]string{
-					"content-type":              "text/html; charset=UTF-8",
-					"content-transfer-encoding": "quoted-printable",
-				},
-			},
+			name: "raw quoted printable html part",
+			request: defaultRequest(mimeDoc(
+				"From: sender@example.com",
+				"To: receiver@example.com",
+				"Subject: qp html body",
+				"Content-Type: text/html; charset=UTF-8",
+				"Content-Transfer-Encoding: quoted-printable",
+				"",
+				"<p>=E4=BD=A0=E5=A5=BD</p>",
+			)),
 			wantSubject:     "qp html body",
 			wantListContent: "<p>你好</p>",
 			wantBody:        "<p>你好</p>",
@@ -393,17 +394,17 @@ func TestEmailDecoding(t *testing.T) {
 			htmlExcludes:    []string{"font-family: monospace", "=E4"},
 		},
 		{
-			name: "non raw declared base64 plain text",
-			request: models.EmailRequest{
-				From:    "sender@example.com",
-				To:      "receiver@example.com",
-				Subject: "declared base64",
-				Body:    "5L2g5aW977yM57qv\n5paH5pys",
-				Headers: map[string]string{
-					"Content-Type":              "text/plain; charset=UTF-8",
-					"Content-Transfer-Encoding": "base64",
-				},
-			},
+			name: "raw declared base64 plain text",
+			request: defaultRequest(mimeDoc(
+				"From: sender@example.com",
+				"To: receiver@example.com",
+				"Subject: declared base64",
+				"Content-Type: text/plain; charset=UTF-8",
+				"Content-Transfer-Encoding: base64",
+				"",
+				"5L2g5aW977yM57qv",
+				"5paH5pys",
+			)),
 			wantSubject:     "declared base64",
 			wantListContent: "你好，纯文本",
 			wantBody:        "你好，纯文本",
@@ -698,19 +699,6 @@ func TestReceiveRejectsMalformedEmail(t *testing.T) {
 		{
 			name:    "unknown transfer encoding",
 			request: defaultRequest("Content-Type: text/plain\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\nhello"),
-		},
-		{
-			name: "non raw invalid declared base64",
-			request: models.EmailRequest{
-				From:    "sender@example.com",
-				To:      "receiver@example.com",
-				Subject: "bad base64",
-				Body:    "!!!not-base64!!!",
-				Headers: map[string]string{
-					"content-type":              "text/plain; charset=UTF-8",
-					"content-transfer-encoding": "base64",
-				},
-			},
 		},
 	}
 

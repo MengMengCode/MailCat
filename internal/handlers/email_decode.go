@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 
 	"mailcat/internal/models"
@@ -27,6 +28,10 @@ type decodedEmail struct {
 	To       string
 	TextBody string
 	HTMLBody string
+	// textBlank/htmlBlank 缓存当前候选是否为空白，避免每读到一个 part 都
+	// 重新扫描已保留的大正文。
+	textBlank bool
+	htmlBlank bool
 }
 
 // decodeEmailRequest 在接收边界完成唯一一次解码。之后写入数据库的
@@ -61,16 +66,19 @@ func decodeEmailRequest(req *models.EmailRequest) error {
 		return nil
 	}
 
-	// 没有 raw MIME 时（非 Worker 客户端），仅按声明解码，不做内容嗅探。
+	// 没有 raw MIME 时（结构化客户端），body/html_body 已经是解码后的 Unicode
+	// 文本：JSON 字符串本身必须是有效 UTF-8，原始邮件 headers 里的 CTE/charset
+	// 不适用于这两个字段。需要按原始邮件解码的客户端应发送 raw_email 或
+	// raw_email_base64，服务端不再对结构化字段做任何猜测。附件/非文本过滤与
+	// multipart 容器字段保留见下。
 	contentType := headerValue(req.Headers, "content-type")
 	mediaType := ""
-	var params map[string]string
 	if contentType != "" {
-		parsedType, parsedParams, err := mime.ParseMediaType(contentType)
+		parsedType, _, err := mime.ParseMediaType(contentType)
 		if err != nil {
 			return fmt.Errorf("parse content-type %q: %w", contentType, err)
 		}
-		mediaType, params = parsedType, parsedParams
+		mediaType = parsedType
 	}
 
 	isMultipart := strings.HasPrefix(mediaType, "multipart/")
@@ -83,38 +91,6 @@ func decodeEmailRequest(req *models.EmailRequest) error {
 		req.Body = ""
 		req.HTMLBody = ""
 		return nil
-	}
-
-	if !isMultipart {
-		encoding := headerValue(req.Headers, "content-transfer-encoding")
-		if encoding != "" {
-			decoded, err := decodeOrKeep(req.Body, encoding)
-			if err != nil {
-				return fmt.Errorf("decode body: %w", err)
-			}
-			req.Body = decoded
-
-			decoded, err = decodeOrKeep(req.HTMLBody, encoding)
-			if err != nil {
-				return fmt.Errorf("decode html body: %w", err)
-			}
-			req.HTMLBody = decoded
-		}
-
-		// 非 raw 的文本单 part 与 raw text part 走同一套 charset 转换与校验。
-		if isTextBodyType(mediaType) {
-			decoded, err := decodeCharset(req.Body, params["charset"])
-			if err != nil {
-				return fmt.Errorf("decode body charset: %w", err)
-			}
-			req.Body = decoded
-
-			decoded, err = decodeCharset(req.HTMLBody, params["charset"])
-			if err != nil {
-				return fmt.Errorf("decode html body charset: %w", err)
-			}
-			req.HTMLBody = decoded
-		}
 	}
 
 	// content-type: text/html 且只提供了 body 时，解码后的内容同时属于
@@ -225,7 +201,7 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 	}
 
 	if strings.HasPrefix(mediaType, "multipart/") {
-		if err := walkMultipart(msg.Body, params["boundary"], parsed); err != nil {
+		if err := walkMultipart(msg.Body, mediaType, params["boundary"], params["start"], parsed); err != nil {
 			return nil, err
 		}
 		return parsed, nil
@@ -257,16 +233,25 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 // charset 转换；外层 CTE 不适用于 multipart 的子 part。缺 boundary、缺少 closing
 // boundary、part 截断或解码失败都返回 error。附件（包括嵌套 multipart 附件）
 // 整棵子树跳过。
-func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) error {
+//
+// multipart/related 按 start 参数选择的根 part 作为正文来源：start 与某个直接
+// 子 part 的 Content-ID 匹配时使用该 part（子 part 是 multipart 时使用其递归
+// 结果），没有 start 时取第一个子 part；声明了 start 但找不到匹配时同样回退到
+// 第一个子 part。资源子 part（图片、CSS 等）不会作为正文的替代内容。
+func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *decodedEmail) error {
 	if boundary == "" {
 		return fmt.Errorf("multipart missing boundary")
 	}
+
+	isRelated := mediaType == "multipart/related"
+	startID := normalizeContentID(start)
+	var first, root *decodedEmail
 
 	multipartReader := multipart.NewReader(reader, boundary)
 	for {
 		part, err := multipartReader.NextPart()
 		if err == io.EOF {
-			return nil
+			break
 		}
 		if err != nil {
 			return fmt.Errorf("read multipart: %w", err)
@@ -283,42 +268,92 @@ func walkMultipart(reader io.Reader, boundary string, parsed *decodedEmail) erro
 			}
 			partType, partParams = parsedType, params
 		}
+		contentID := normalizeContentID(part.Header.Get("Content-ID"))
 
-		if isAttachment(part.Header.Get("Content-Disposition")) {
-			part.Close()
-			continue
-		}
-		if strings.HasPrefix(partType, "multipart/") {
-			err := walkMultipart(part, partParams["boundary"], parsed)
-			part.Close()
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		if !isTextBodyType(partType) {
-			part.Close()
-			continue
-		}
-
-		data, readErr := io.ReadAll(part)
+		partResult, err := decodeMultipartPart(part, partType, partParams)
 		part.Close()
-		if readErr != nil {
-			return fmt.Errorf("read part: %w", readErr)
-		}
-
-		decoded, err := decodeTextPart(data, part.Header.Get("Content-Transfer-Encoding"), partParams["charset"])
 		if err != nil {
-			return fmt.Errorf("decode part: %w", err)
+			return err
 		}
 
-		switch partType {
-		case "text/html":
-			setBodyCandidate(&parsed.HTMLBody, decoded)
-		case "text/plain":
-			setBodyCandidate(&parsed.TextBody, decoded)
+		if !isRelated {
+			mergeBody(parsed, partResult)
+			continue
+		}
+		if first == nil {
+			first = partResult
+		}
+		if root == nil && startID != "" && contentID == startID &&
+			!isAttachment(part.Header.Get("Content-Disposition")) &&
+			(isTextBodyType(partType) || strings.HasPrefix(partType, "multipart/")) {
+			root = partResult
 		}
 	}
+
+	if isRelated {
+		chosen := root
+		if chosen == nil {
+			chosen = first
+		}
+		if chosen != nil {
+			mergeBody(parsed, chosen)
+		}
+	}
+	return nil
+}
+
+// decodeMultipartPart 把单个 part 解码成候选正文；附件、非文本 part 返回空结果，
+// 嵌套 multipart 用其自己的 boundary/start 递归处理。
+func decodeMultipartPart(part *multipart.Part, partType string, partParams map[string]string) (*decodedEmail, error) {
+	result := &decodedEmail{}
+	if isAttachment(part.Header.Get("Content-Disposition")) {
+		return result, nil
+	}
+	if strings.HasPrefix(partType, "multipart/") {
+		if err := walkMultipart(part, partType, partParams["boundary"], partParams["start"], result); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+	if !isTextBodyType(partType) {
+		return result, nil
+	}
+
+	data, err := io.ReadAll(part)
+	if err != nil {
+		return nil, fmt.Errorf("read part: %w", err)
+	}
+	decoded, err := decodeTextPart(data, part.Header.Get("Content-Transfer-Encoding"), partParams["charset"])
+	if err != nil {
+		return nil, fmt.Errorf("decode part: %w", err)
+	}
+
+	if partType == "text/html" {
+		result.HTMLBody = decoded
+	} else {
+		result.TextBody = decoded
+	}
+	return result, nil
+}
+
+// mergeBody 把一个 part 的结果并入目标：同类正文优先保留非空白内容，只有空白
+// 内容时也保留。空字符串视为没有候选。
+func mergeBody(dst, src *decodedEmail) {
+	if src.TextBody != "" {
+		selectBody(&dst.TextBody, &dst.textBlank, src.TextBody)
+	}
+	if src.HTMLBody != "" {
+		selectBody(&dst.HTMLBody, &dst.htmlBlank, src.HTMLBody)
+	}
+}
+
+// normalizeContentID 去掉 Content-ID/start 参数可选的两侧尖括号与空白。
+func normalizeContentID(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, "<") && strings.HasSuffix(value, ">") {
+		value = strings.TrimSpace(value[1 : len(value)-1])
+	}
+	return value
 }
 
 // isTextBodyType 只有 text/plain 和 text/html 会作为正文；其他 text/*（如
@@ -339,10 +374,11 @@ func decodeTextPart(data []byte, encoding, charsetLabel string) (string, error) 
 
 // decodeCharset 按 MIME charset 标签把字节转为 UTF-8，并校验输入确实能被该
 // 字符集无损表示。UTF-8 用 utf8.ValidString 校验；US-ASCII 要求所有字节
-// < 0x80。其他编码在 x/text 中把非法或截断的字节替换为 U+FFFD 且不返回错误
-// （见 encoding/simplifiedchinese/gbk.go），因此解码结果不含 U+FFFD 即可证明
-// 输入有效；合法的非双射映射（如 GBK 的 0xA2E3/0xA3A0、GB18030 的 0x80）
-// 解码后不是 U+FFFD，不受影响。
+// < 0x80；UTF-16 按 RFC 2781 用 BOM 决定字节序并消费 BOM，无 BOM 时使用
+// 默认大端。其他编码在 x/text 中把非法或截断的字节替换为 U+FFFD 且不返回
+// 错误（见 encoding/simplifiedchinese/gbk.go），因此解码结果不含 U+FFFD
+// 通常说明输入有效；但这不是充分条件：ISO-2022-JP 解码器会把区点中越界的
+// 第二字节映射到相邻区点而不产生 U+FFFD，所以该标签先做结构校验。
 //
 // 解码结果含 U+FFFD 时，需要区分“非法字节的替换”和“字符集本身把 U+FFFD
 // 编码成的字节序列”（如 GB18030 的 84 31 A4 37）。后者是合法输入，不能因
@@ -353,7 +389,8 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 		return content, nil
 	}
 
-	switch strings.ToLower(strings.ReplaceAll(label, "_", "-")) {
+	normalized := strings.ToLower(strings.ReplaceAll(label, "_", "-"))
+	switch normalized {
 	case "utf-8", "utf8":
 		if !utf8.ValidString(content) {
 			return "", fmt.Errorf("invalid UTF-8 bytes for charset %q", label)
@@ -366,6 +403,12 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 			}
 		}
 		return content, nil
+	case "iso-2022-jp", "csiso2022jp":
+		// x/text 在该标签下会把 JIS 区点的越界第二字节（如 0x7F）映射到
+		// 相邻区点且不报错，必须在解码前按 RFC 1468 的状态机校验。
+		if err := validateISO2022JP([]byte(content)); err != nil {
+			return "", fmt.Errorf("content is not valid %q: %w", label, err)
+		}
 	}
 
 	// 与 charset.NewReaderLabel 使用同一套 WHATWG label；这里直接取原始
@@ -374,6 +417,9 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 	enc, err := htmlindex.Get(label)
 	if err != nil {
 		return "", fmt.Errorf("unsupported charset %q: %w", label, err)
+	}
+	if normalized == "utf-16" || normalized == "utf16" {
+		enc, content = utf16BOMEncoding(content)
 	}
 	// WHATWG 把 iso-2022-cn、hz-gb-2312 等未实现的标签映射为 replacement，
 	// 解码结果只有 U+FFFD，没有可用的文本表示，按不支持的字符集拒绝。
@@ -433,11 +479,99 @@ func validReplacementSequences(content []byte, enc encoding.Encoding, replacemen
 	return true
 }
 
-// setBodyCandidate 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时
-// 也必须保留，纯空白正文同样是正文。
-func setBodyCandidate(dst *string, value string) {
-	if *dst == "" || (strings.TrimSpace(*dst) == "" && strings.TrimSpace(value) != "") {
+// utf16BOMEncoding 按 RFC 2781 为 MIME 的 UTF-16 标签选择字节序：BOM 决定
+// 字节序并在转换前消费；没有 BOM 时使用默认大端。
+func utf16BOMEncoding(content string) (encoding.Encoding, string) {
+	data := []byte(content)
+	endianness := unicode.BigEndian
+	switch {
+	case len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF:
+		data = data[2:]
+	case len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE:
+		endianness = unicode.LittleEndian
+		data = data[2:]
+	}
+	return unicode.UTF16(endianness, unicode.IgnoreBOM), string(data)
+}
+
+// validateISO2022JP 按 RFC 1468 的状态机校验 ISO-2022-JP 字节序列，至少覆盖
+// x/text 会静默接受的越界 JIS 区点字节对。ASCII、JIS X 0201 Roman、片假名和
+// JIS X 0208/0212 状态与 x/text 解码器保持一致；JIS 状态下换行回到 ASCII。
+func validateISO2022JP(content []byte) error {
+	const (
+		asciiState = iota
+		katakanaState
+		jis0208State
+		jis0212State
+	)
+	state := asciiState
+	for i := 0; i < len(content); {
+		c0 := content[i]
+		if c0 >= utf8.RuneSelf {
+			return fmt.Errorf("invalid byte 0x%02x at offset %d", c0, i)
+		}
+		if c0 == 0x1B {
+			if i+2 >= len(content) {
+				return fmt.Errorf("truncated escape sequence at offset %d", i)
+			}
+			c1, c2 := content[i+1], content[i+2]
+			switch {
+			case c1 == '$' && (c2 == '@' || c2 == 'B'):
+				state = jis0208State
+				i += 3
+			case c1 == '$' && c2 == '(':
+				if i+3 >= len(content) || content[i+3] != 'D' {
+					return fmt.Errorf("invalid escape sequence at offset %d", i)
+				}
+				state = jis0212State
+				i += 4
+			case c1 == '(' && (c2 == 'B' || c2 == 'J'):
+				state = asciiState
+				i += 3
+			case c1 == '(' && c2 == 'I':
+				state = katakanaState
+				i += 3
+			default:
+				return fmt.Errorf("invalid escape sequence at offset %d", i)
+			}
+			continue
+		}
+
+		switch state {
+		case asciiState:
+			i++
+		case katakanaState:
+			if c0 < 0x21 || c0 >= 0x60 {
+				return fmt.Errorf("invalid katakana byte 0x%02x at offset %d", c0, i)
+			}
+			i++
+		default:
+			if c0 == 0x0A {
+				state = asciiState
+				i++
+				continue
+			}
+			if i+1 >= len(content) {
+				return fmt.Errorf("truncated JIS pair at offset %d", i)
+			}
+			c1 := content[i+1]
+			if c0 < 0x21 || c0 > 0x7E || c1 < 0x21 || c1 > 0x7E {
+				return fmt.Errorf("invalid JIS pair 0x%02x 0x%02x at offset %d", c0, c1, i)
+			}
+			i += 2
+		}
+	}
+	return nil
+}
+
+// selectBody 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时
+// 也必须保留，纯空白正文同样是正文。blank 是该值是否为空白的缓存，使保留
+// 一个大正文后不必为每个后续 part 重新 TrimSpace 它。
+func selectBody(dst *string, blank *bool, value string) {
+	valueBlank := strings.TrimSpace(value) == ""
+	if *dst == "" || (*blank && !valueBlank) {
 		*dst = value
+		*blank = valueBlank
 	}
 }
 
