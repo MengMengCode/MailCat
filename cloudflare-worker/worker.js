@@ -258,17 +258,15 @@ export default {
       const subject = message.headers.get('subject') || message.headers.get('Subject') || '';
       console.log('Email subject:', subject);
       
-      // 解析邮件内容 - 使用不同的方法尝试获取内容
-      let body = '';
-      let htmlBody = '';
+      // 读取完整 MIME 原文。主题/正文的传输编码解码由服务端在接收边界统一完成；
+      // ForwardableEmailMessage 只有 raw/headers 等字段，没有 text()/html()。
       let rawContent = '';
-      
+
       try {
-        // 尝试获取原始内容
         const reader = message.raw.getReader();
         const chunks = [];
         let done = false;
-        
+
         while (!done) {
           const { value, done: readerDone } = await reader.read();
           done = readerDone;
@@ -276,73 +274,37 @@ export default {
             chunks.push(value);
           }
         }
-        
+
         const rawBytes = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0));
         let offset = 0;
         for (const chunk of chunks) {
           rawBytes.set(chunk, offset);
           offset += chunk.length;
         }
-        
+
         rawContent = new TextDecoder().decode(rawBytes);
         console.log('Raw email content length:', rawContent.length);
-        console.log('Raw email preview:', rawContent.substring(0, 500));
-        
+
       } catch (e) {
         console.warn('Failed to get raw content:', e.message);
       }
-      
-      try {
-        body = await message.text();
-        console.log('Text body length:', body.length);
-        console.log('Text body preview:', body.substring(0, 200));
-      } catch (e) {
-        console.warn('Failed to get text body:', e.message);
-      }
-      
-      try {
-        htmlBody = await message.html() || '';
-        console.log('HTML body length:', htmlBody.length);
-      } catch (e) {
-        console.warn('Failed to get HTML body:', e.message);
-      }
-      
-      // 如果没有获取到正文，尝试从原始内容中提取
-      if (!body && rawContent) {
-        // 简单的邮件内容提取
-        const lines = rawContent.split('\n');
-        let inBody = false;
-        const bodyLines = [];
-        
-        for (const line of lines) {
-          if (inBody) {
-            bodyLines.push(line);
-          } else if (line.trim() === '') {
-            inBody = true; // 空行后开始邮件正文
-          }
-        }
-        
-        if (bodyLines.length > 0) {
-          body = bodyLines.join('\n').trim();
-          console.log('Extracted body from raw content:', body.substring(0, 200));
-        }
-      }
-      
+
+      // 只上传 raw_email，避免 raw 与 body/html_body 重复放大请求体积
       const emailData = {
         from: message.from,
         to: message.to,
         subject: subject,
-        body: body || rawContent || '(无法解析邮件内容)',
-        html_body: htmlBody,
-        headers: Object.fromEntries(message.headers)
+        body: '',
+        html_body: '',
+        headers: Object.fromEntries(message.headers),
+        raw_email: rawContent
       };
-      
+
       console.log('Final email data:', {
         from: emailData.from,
         to: emailData.to,
         subject: emailData.subject,
-        bodyLength: emailData.body.length,
-        htmlBodyLength: emailData.html_body.length,
+        rawEmailLength: emailData.raw_email.length,
         headerCount: Object.keys(emailData.headers).length
       });
 

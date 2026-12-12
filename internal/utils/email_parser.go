@@ -141,13 +141,25 @@ func decodeContent(content string, headers map[string]string) (string, error) {
 	return decodeByEncoding(content, encoding)
 }
 
+// DecodeTransferEncoding 按 MIME 的 Content-Transfer-Encoding 解码内容
+func DecodeTransferEncoding(content, encoding string) (string, error) {
+	return decodeByEncoding(content, encoding)
+}
+
 // decodeByEncoding 根据指定编码解码内容
 func decodeByEncoding(content, encoding string) (string, error) {
 	encoding = strings.ToLower(strings.TrimSpace(encoding))
 	
 	switch encoding {
 	case "base64":
-		decoded, err := base64.StdEncoding.DecodeString(content)
+		// MIME base64 通常按 76 列换行，标准解码器不接受换行符
+		cleanContent := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, content)
+		decoded, err := base64.StdEncoding.DecodeString(cleanContent)
 		if err != nil {
 			return content, err
 		}

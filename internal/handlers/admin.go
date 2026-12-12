@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mailcat/internal/database"
+	"mailcat/internal/utils"
 	"github.com/gin-gonic/gin"
 )
 
@@ -295,6 +296,11 @@ func (h *AdminHandler) GetAdminEmails(c *gin.Context) {
 			"error": "Failed to get emails",
 		})
 		return
+	}
+
+	// 与公开列表/详情使用同一套已解码字段，旧数据主题在此兼容解码
+	for i := range response.Emails {
+		response.Emails[i].Subject = utils.DecodeHeader(response.Emails[i].Subject)
 	}
 
 	c.JSON(http.StatusOK, response)
