@@ -123,44 +123,44 @@
                       <span class="example-desc">查询第1页，每页20条（默认）</span>
                     </div>
                     <div class="example-item">
-                      <code>{{ apiEndpoints.query }}&page=2</code>
+                      <code>{{ apiEndpoints.query }}?page=2</code>
                       <span class="example-desc">查询第2页，每页20条</span>
                     </div>
                     <div class="example-item">
-                      <code>{{ apiEndpoints.query }}&page=3&limit=50</code>
+                      <code>{{ apiEndpoints.query }}?page=3&limit=50</code>
                       <span class="example-desc">查询第3页，每页50条</span>
                     </div>
                   </div>
-                  
+
                   <div class="example-section">
                     <h4>2. 查询全部邮件：</h4>
                     <div class="method-section">
                       <strong>方法一：设置较大的limit值</strong>
                       <div class="example-item">
-                        <code>{{ apiEndpoints.query }}&limit=100</code>
+                        <code>{{ apiEndpoints.query }}?limit=100</code>
                         <span class="example-desc">设置limit为100（系统最大限制）</span>
                       </div>
                     </div>
-                    
+
                     <div class="method-section">
                       <strong>方法二：分页遍历所有邮件</strong>
                       <div class="example-item">
-                        <code>{{ apiEndpoints.query }}&page=1&limit=100</code>
+                        <code>{{ apiEndpoints.query }}?page=1&limit=100</code>
                         <span class="example-desc">先查询第1页获取总数</span>
                       </div>
                       <div class="example-item">
-                        <code>{{ apiEndpoints.query }}&page=2&limit=100</code>
+                        <code>{{ apiEndpoints.query }}?page=2&limit=100</code>
                         <span class="example-desc">根据返回的total字段计算总页数，然后逐页查询</span>
                       </div>
                     </div>
                   </div>
-                  
+
                   <div class="example-section">
                     <h4>参数说明：</h4>
                     <ul class="param-list">
                       <li><code>page</code>: 页码（默认：1，最小值：1）</li>
                       <li><code>limit</code>: 每页数量（默认：20，范围：1-100）</li>
-                      <li><code>token</code>: 认证令牌（也可使用 Authorization: Bearer token 头部）</li>
+                      <li>认证：请求头 <code>Authorization: Bearer &lt;token&gt;</code>（不支持 <code>?token=</code>）</li>
                     </ul>
                   </div>
                 </div>
@@ -290,9 +290,9 @@ export default {
     const showEmailDialog = ref(false)
     const selectedEmailId = ref(null)
 
-    // API端点信息
+    // API端点信息（认证统一使用 Authorization: Bearer <token> 请求头）
     const apiEndpoints = computed(() => ({
-      query: `${window.location.origin}/api/v1/emails?token=${config.api_token}`,
+      query: `${window.location.origin}/api/v1/emails`,
       receive: `${window.location.origin}/api/v1/emails`
     }))
 

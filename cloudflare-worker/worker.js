@@ -1,6 +1,17 @@
 // Cloudflare Worker 示例代码
 // 用于接收邮件并转发到Go API
 
+// 分块把字节转为二进制字符串再 base64，避免大邮件触发 String.fromCharCode
+// 参数数量上限。btoa 在 Cloudflare Workers 和 Node 测试环境均可用。
+function bytesToBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export default {
   // 处理HTTP请求
   async fetch(request, env, ctx) {
@@ -258,17 +269,17 @@ export default {
       const subject = message.headers.get('subject') || message.headers.get('Subject') || '';
       console.log('Email subject:', subject);
       
-      // 解析邮件内容 - 使用不同的方法尝试获取内容
-      let body = '';
-      let htmlBody = '';
-      let rawContent = '';
-      
+      // 读取完整 MIME 原文。主题/正文的传输编码与字符集解码由服务端在接收边界
+      // 统一完成；ForwardableEmailMessage 只有 raw/headers 等字段，没有 text()/html()。
+      // 原始字节必须无损传输：先按字节收集，再 base64 编码，不能先经 UTF-8
+      // TextDecoder（会把 GBK 等 8bit 内容不可逆地替换为 U+FFFD）。
+      let rawBytes;
+
       try {
-        // 尝试获取原始内容
         const reader = message.raw.getReader();
         const chunks = [];
         let done = false;
-        
+
         while (!done) {
           const { value, done: readerDone } = await reader.read();
           done = readerDone;
@@ -276,73 +287,47 @@ export default {
             chunks.push(value);
           }
         }
-        
-        const rawBytes = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0));
+
+        rawBytes = new Uint8Array(chunks.reduce((acc, chunk) => acc + chunk.length, 0));
         let offset = 0;
         for (const chunk of chunks) {
           rawBytes.set(chunk, offset);
           offset += chunk.length;
         }
-        
-        rawContent = new TextDecoder().decode(rawBytes);
-        console.log('Raw email content length:', rawContent.length);
-        console.log('Raw email preview:', rawContent.substring(0, 500));
-        
+
+        console.log('Raw email byte length:', rawBytes.length);
+
       } catch (e) {
-        console.warn('Failed to get raw content:', e.message);
+        // raw 是服务端解码的唯一来源；读取失败时不能上传空内容让邮件静默丢失。
+        console.error('Failed to read raw email:', e.message);
+        message.setReject(`Failed to read raw email: ${e.message}`);
+        return;
       }
-      
-      try {
-        body = await message.text();
-        console.log('Text body length:', body.length);
-        console.log('Text body preview:', body.substring(0, 200));
-      } catch (e) {
-        console.warn('Failed to get text body:', e.message);
+
+      if (rawBytes.length === 0) {
+        console.error('Raw email content is empty');
+        message.setReject('Raw email content is empty');
+        return;
       }
-      
-      try {
-        htmlBody = await message.html() || '';
-        console.log('HTML body length:', htmlBody.length);
-      } catch (e) {
-        console.warn('Failed to get HTML body:', e.message);
-      }
-      
-      // 如果没有获取到正文，尝试从原始内容中提取
-      if (!body && rawContent) {
-        // 简单的邮件内容提取
-        const lines = rawContent.split('\n');
-        let inBody = false;
-        const bodyLines = [];
-        
-        for (const line of lines) {
-          if (inBody) {
-            bodyLines.push(line);
-          } else if (line.trim() === '') {
-            inBody = true; // 空行后开始邮件正文
-          }
-        }
-        
-        if (bodyLines.length > 0) {
-          body = bodyLines.join('\n').trim();
-          console.log('Extracted body from raw content:', body.substring(0, 200));
-        }
-      }
-      
+
+      // 只上传 base64 原始字节，避免 raw 与 base64 重复放大请求体积。
+      // raw_email_encoding 明确标记传输编码，服务端优先按它解码。
       const emailData = {
         from: message.from,
         to: message.to,
         subject: subject,
-        body: body || rawContent || '(无法解析邮件内容)',
-        html_body: htmlBody,
-        headers: Object.fromEntries(message.headers)
+        body: '',
+        html_body: '',
+        headers: Object.fromEntries(message.headers),
+        raw_email_base64: bytesToBase64(rawBytes),
+        raw_email_encoding: 'base64'
       };
-      
+
       console.log('Final email data:', {
         from: emailData.from,
         to: emailData.to,
         subject: emailData.subject,
-        bodyLength: emailData.body.length,
-        htmlBodyLength: emailData.html_body.length,
+        rawEmailByteLength: rawBytes.length,
         headerCount: Object.keys(emailData.headers).length
       });
 

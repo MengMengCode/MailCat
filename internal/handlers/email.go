@@ -1,16 +1,16 @@
 package handlers
 
 import (
-	"encoding/base64"
+	"encoding/json"
+	"mime"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"mailcat/internal/database"
 	"mailcat/internal/models"
-	"mailcat/internal/utils"
-	"github.com/gin-gonic/gin"
 )
 
 type EmailHandler struct {
@@ -25,24 +25,11 @@ func NewEmailHandler(db *database.DB, authToken string) *EmailHandler {
 	}
 }
 
-// AuthMiddleware 验证API令牌（支持 Authorization 请求头和 URL query 参数）
+// AuthMiddleware 验证API令牌。只接受 Authorization: Bearer <token> 请求头，
+// 不支持把令牌放在 URL query 中，避免令牌泄露到访问日志、Referer 和浏览器历史。
 func (h *EmailHandler) AuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authorized := false
-
-		// 方式1：Authorization: Bearer <token> 请求头
-		if header := c.GetHeader("Authorization"); header == "Bearer "+h.authToken {
-			authorized = true
-		}
-
-		// 方式2：URL query 参数 ?token=<token>
-		if !authorized {
-			if queryToken := c.Query("token"); queryToken == h.authToken {
-				authorized = true
-			}
-		}
-
-		if !authorized {
+		if c.GetHeader("Authorization") != "Bearer "+h.authToken {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"error": "Unauthorized",
 			})
@@ -59,7 +46,17 @@ func (h *EmailHandler) ReceiveEmail(c *gin.Context) {
 	var emailReq models.EmailRequest
 	if err := c.ShouldBindJSON(&emailReq); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid request body",
+			"error":   "Invalid request body",
+			"details": err.Error(),
+		})
+		return
+	}
+
+	// 在接收边界完成唯一一次解码，随后入库的字段均为解码后的内容。
+	// 解析或解码失败必须拒绝接收，不能把不可信的原文静默入库。
+	if err := decodeEmailRequest(&emailReq); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":   "Failed to decode email",
 			"details": err.Error(),
 		})
 		return
@@ -68,7 +65,7 @@ func (h *EmailHandler) ReceiveEmail(c *gin.Context) {
 	email, err := h.db.SaveEmail(&emailReq)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to save email",
+			"error":   "Failed to save email",
 			"details": err.Error(),
 		})
 		return
@@ -98,7 +95,7 @@ func (h *EmailHandler) GetEmails(c *gin.Context) {
 	response, err := h.db.GetEmails(page, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to get emails",
+			"error":   "Failed to get emails",
 			"details": err.Error(),
 		})
 		return
@@ -107,68 +104,7 @@ func (h *EmailHandler) GetEmails(c *gin.Context) {
 	// 清理返回字段：只返回核心字段（发件人，收件人，收件时间，主题，内容）
 	optimizedEmails := make([]gin.H, len(response.Emails))
 	for i, email := range response.Emails {
-		// 解析和清理邮件内容
-		body := email.Body
-		htmlBody := email.HTMLBody
-		
-		// 首先检查是否是纯Base64编码的内容
-		if body != "" && isBase64Content(body) {
-			if decoded, err := base64.StdEncoding.DecodeString(body); err == nil {
-				body = string(decoded)
-			}
-		}
-		
-		// 优先尝试解析MIME格式内容（包含base64解码）
-		if body != "" && isMIMEContent(body) {
-			if parsedContent, parseErr := utils.ParseMIMEContent(body); parseErr == nil {
-				if parsedContent.TextBody != "" {
-					body = parsedContent.TextBody
-				}
-				if parsedContent.HTMLBody != "" {
-					htmlBody = parsedContent.HTMLBody
-				}
-			}
-		} else if body != "" && (strings.Contains(body, "Content-Type:") || strings.Contains(body, "boundary=")) {
-			// 如果body包含multipart数据，尝试标准解析
-			if parsedContent, parseErr := utils.ParseEmailFromRaw(body); parseErr == nil {
-				if parsedContent.TextBody != "" {
-					body = parsedContent.TextBody
-				}
-				if parsedContent.HTMLBody != "" {
-					htmlBody = parsedContent.HTMLBody
-				}
-			}
-		}
-		
-		// 如果还是空的，尝试从raw_email解析
-		if (body == "" || htmlBody == "") && email.RawEmail != "" {
-			rawEmail := email.RawEmail
-			
-			// 检查raw_email是否是Base64编码
-			if isBase64Content(rawEmail) {
-				if decoded, err := base64.StdEncoding.DecodeString(rawEmail); err == nil {
-					rawEmail = string(decoded)
-				}
-			}
-			
-			if isMIMEContent(rawEmail) {
-				if parsedContent, parseErr := utils.ParseMIMEContent(rawEmail); parseErr == nil {
-					if body == "" && parsedContent.TextBody != "" {
-						body = parsedContent.TextBody
-					}
-					if htmlBody == "" && parsedContent.HTMLBody != "" {
-						htmlBody = parsedContent.HTMLBody
-					}
-				}
-			} else if parsedContent, parseErr := utils.ParseEmailFromRaw(rawEmail); parseErr == nil {
-				if body == "" && parsedContent.TextBody != "" {
-					body = parsedContent.TextBody
-				}
-				if htmlBody == "" && parsedContent.HTMLBody != "" {
-					htmlBody = parsedContent.HTMLBody
-				}
-			}
-		}
+		normalizeStoredEmail(&email)
 
 		// 清理发件人和收件人字段，移除多余的格式
 		from := cleanEmailAddress(email.From)
@@ -176,11 +112,11 @@ func (h *EmailHandler) GetEmails(c *gin.Context) {
 
 		optimizedEmails[i] = gin.H{
 			"id":          email.ID,
-			"from":        from,              // 发件人（已清理）
-			"to":          to,                // 收件人（已清理）
-			"received_at": email.ReceivedAt,  // 收件时间
-			"subject":     email.Subject,     // 主题
-			"content":     body,              // 纯文本内容（已解析和清理）
+			"from":        from,             // 发件人（已清理）
+			"to":          to,               // 收件人（已清理）
+			"received_at": email.ReceivedAt, // 收件时间
+			"subject":     email.Subject,    // 主题（入库时已解码）
+			"content":     email.Body,       // 纯文本内容（入库时已解码）
 		}
 	}
 
@@ -213,84 +149,17 @@ func (h *EmailHandler) GetEmailByID(c *gin.Context) {
 		return
 	}
 
-	// 解析和清理邮件内容
+	// 旧行可能只保存了 raw_email 或只有 html_body，读取时补齐展示字段。
+	normalizeStoredEmail(email)
+
+	// 入库时已完成解码；读取路径不再做 base64/MIME/QP 嗅探。
 	body := email.Body
 	htmlBody := email.HTMLBody
-	
-	// 首先检查是否是纯Base64编码的内容
-	if body != "" && isBase64Content(body) {
-		if decoded, err := base64.StdEncoding.DecodeString(body); err == nil {
-			body = string(decoded)
-		}
-	}
-	
-	// 优先尝试解析MIME格式内容（包含base64解码）
-	if body != "" && isMIMEContent(body) {
-		if parsedContent, parseErr := utils.ParseMIMEContent(body); parseErr == nil {
-			if parsedContent.TextBody != "" {
-				body = parsedContent.TextBody
-			}
-			if parsedContent.HTMLBody != "" {
-				htmlBody = parsedContent.HTMLBody
-			}
-		}
-	} else if body != "" && (strings.Contains(body, "Content-Type:") || strings.Contains(body, "boundary=")) {
-		// 如果body包含multipart数据，尝试标准解析
-		if parsedContent, parseErr := utils.ParseEmailFromRaw(body); parseErr == nil {
-			if parsedContent.TextBody != "" {
-				body = parsedContent.TextBody
-			}
-			if parsedContent.HTMLBody != "" {
-				htmlBody = parsedContent.HTMLBody
-			}
-		}
-	}
-	
-	// 如果还是空的，尝试从raw_email解析
-	if (body == "" || htmlBody == "") && email.RawEmail != "" {
-		rawEmail := email.RawEmail
-		
-		// 检查raw_email是否是Base64编码
-		if isBase64Content(rawEmail) {
-			if decoded, err := base64.StdEncoding.DecodeString(rawEmail); err == nil {
-				rawEmail = string(decoded)
-			}
-		}
-		
-		if isMIMEContent(rawEmail) {
-			if parsedContent, parseErr := utils.ParseMIMEContent(rawEmail); parseErr == nil {
-				if body == "" && parsedContent.TextBody != "" {
-					body = parsedContent.TextBody
-				}
-				if htmlBody == "" && parsedContent.HTMLBody != "" {
-					htmlBody = parsedContent.HTMLBody
-				}
-			}
-		} else if parsedContent, parseErr := utils.ParseEmailFromRaw(rawEmail); parseErr == nil {
-			if body == "" && parsedContent.TextBody != "" {
-				body = parsedContent.TextBody
-			}
-			if htmlBody == "" && parsedContent.HTMLBody != "" {
-				htmlBody = parsedContent.HTMLBody
-			}
-		}
-	}
 
-	// 如果没有HTML内容但有纯文本内容，将纯文本转换为HTML
-	if htmlBody == "" && body != "" {
+	// 旧数据可能没有 html_body。仅当存储的头部明确声明为单 part 纯文本时，
+	// 才把纯文本转换为展示用 HTML；HTML 内容不会经过 textToHTML。
+	if htmlBody == "" && body != "" && declaredPlainText(email.Headers) {
 		htmlBody = textToHTML(body)
-	}
-
-	// 最终兜底：检测并解码残留的 Quoted-Printable 编码
-	if htmlBody != "" && utils.IsQuotedPrintable(htmlBody) {
-		if decoded, err := utils.DecodeQuotedPrintable(htmlBody); err == nil {
-			htmlBody = decoded
-		}
-	}
-	if body != "" && utils.IsQuotedPrintable(body) {
-		if decoded, err := utils.DecodeQuotedPrintable(body); err == nil {
-			body = decoded
-		}
 	}
 
 	// 清理发件人和收件人字段
@@ -300,36 +169,38 @@ func (h *EmailHandler) GetEmailByID(c *gin.Context) {
 	// 返回完整的邮件详情，包括头部信息
 	response := gin.H{
 		"id":          email.ID,
-		"from":        from,              // 发件人（已清理）
-		"to":          to,                // 收件人（已清理）
-		"received_at": email.ReceivedAt,  // 收件时间
-		"created_at":  email.CreatedAt,   // 创建时间
-		"subject":     email.Subject,     // 主题
-		"body":        body,              // 纯文本内容（已解析和清理）
-		"html_body":   htmlBody,          // HTML内容（仅用于详情查看）
-		"headers":     email.Headers,     // 邮件头部信息
+		"from":        from,             // 发件人（已清理）
+		"to":          to,               // 收件人（已清理）
+		"received_at": email.ReceivedAt, // 收件时间
+		"created_at":  email.CreatedAt,  // 创建时间
+		"subject":     email.Subject,    // 主题（入库时已解码）
+		"body":        body,             // 纯文本内容（入库时已解码）
+		"html_body":   htmlBody,         // HTML内容（仅用于详情查看）
+		"headers":     email.Headers,    // 邮件头部信息
 	}
 
 	c.JSON(http.StatusOK, response)
 }
 
-// isMIMEContent 检查内容是否为MIME格式
-func isMIMEContent(content string) bool {
-	// 检查是否包含MIME边界标识符，同时支持 \n 和 \r\n 换行
-	lines := strings.FieldsFunc(content, func(r rune) bool {
-		return r == '\n'
-	})
-	for _, line := range lines {
-		line = strings.TrimRight(line, "\r")
-		// 查找以 -- 开头的边界线，且长度合理
-		if strings.HasPrefix(line, "--") && len(line) > 10 {
-			// 进一步验证是否包含Content-Type
-			if strings.Contains(content, "Content-Type:") {
-				return true
-			}
-		}
+// declaredPlainText 根据入库头部判断旧数据是否为单 part 纯文本。
+// 只读取声明的 content-type，不做内容嗅探。
+func declaredPlainText(headersJSON string) bool {
+	if headersJSON == "" {
+		return false
 	}
-	return false
+	var headers map[string]string
+	if err := json.Unmarshal([]byte(headersJSON), &headers); err != nil {
+		return false
+	}
+	contentType := headerValue(headers, "content-type")
+	if contentType == "" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return mediaType == "text/plain"
 }
 
 // cleanEmailAddress 清理邮件地址，移除多余的格式
@@ -337,7 +208,7 @@ func cleanEmailAddress(address string) string {
 	if address == "" {
 		return ""
 	}
-	
+
 	// 移除引号和尖括号，提取纯邮件地址
 	// 例如: "lammy2021" <lammy2021@126.com> -> lammy2021@126.com
 	re := regexp.MustCompile(`<([^>]+)>`)
@@ -345,11 +216,11 @@ func cleanEmailAddress(address string) string {
 	if len(matches) > 1 {
 		return matches[1]
 	}
-	
+
 	// 移除引号
 	address = strings.Trim(address, `"`)
 	address = strings.TrimSpace(address)
-	
+
 	return address
 }
 
@@ -361,81 +232,123 @@ func (h *EmailHandler) HealthCheck(c *gin.Context) {
 	})
 }
 
-// isBase64Content 检查内容是否是Base64编码
-func isBase64Content(content string) bool {
-	// 移除换行符和空格
-	cleanContent := strings.ReplaceAll(content, "\r\n", "")
-	cleanContent = strings.ReplaceAll(cleanContent, "\n", "")
-	cleanContent = strings.ReplaceAll(cleanContent, " ", "")
-	
-	// Base64内容应该只包含Base64字符集
-	if len(cleanContent) == 0 {
-		return false
-	}
-	
-	// 检查长度是否是4的倍数（Base64特征）
-	if len(cleanContent)%4 != 0 {
-		return false
-	}
-	
-	// 检查是否只包含Base64字符
-	for _, char := range cleanContent {
-		if !((char >= 'A' && char <= 'Z') ||
-			 (char >= 'a' && char <= 'z') ||
-			 (char >= '0' && char <= '9') ||
-			 char == '+' || char == '/' || char == '=') {
-			return false
-		}
-	}
-	
-	// 尝试解码以验证是否是有效的Base64
-	_, err := base64.StdEncoding.DecodeString(cleanContent)
-	return err == nil
-}
+// textLinkPattern 一次匹配一个 URL 或邮箱。URL 分支在前：URL 中的邮箱会随
+// URL 整体匹配，不会被邮箱分支再次包一层链接。
+var textLinkPattern = regexp.MustCompile(`https?://[^\s<>"']+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 
-// textToHTML 将纯文本转换为HTML格式
+// textSpaceRun 匹配连续两个及以上空格，保留第一个空格，其余转为 &nbsp;。
+var textSpaceRun = regexp.MustCompile(`  +`)
+
+// htmlTextEscaper 在文本上下文和双引号属性上下文中转义 HTML 特殊字符。
+// strings.NewReplacer 单遍替换，不会把生成的实体再次转义。
+var htmlTextEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&#39;",
+)
+
+// textToHTML 将纯文本转换为HTML格式。先按文本/URL/邮箱切分原始纯文本，
+// 再分别按文本上下文或属性上下文转义，不对已生成的 HTML 做二次正则替换。
 func textToHTML(text string) string {
 	if text == "" {
 		return ""
 	}
-	
-	// 转义HTML特殊字符
-	text = strings.ReplaceAll(text, "&", "&")
-	text = strings.ReplaceAll(text, "<", "<")
-	text = strings.ReplaceAll(text, ">", ">")
-	text = strings.ReplaceAll(text, "\"", "&quot;")
-	text = strings.ReplaceAll(text, "'", "&#39;")
-	
-	// 将换行符转换为<br>标签
-	text = strings.ReplaceAll(text, "\r\n", "<br>")
-	text = strings.ReplaceAll(text, "\n", "<br>")
-	text = strings.ReplaceAll(text, "\r", "<br>")
-	
-	// 将多个空格转换为&nbsp;
-	text = regexp.MustCompile(`  +`).ReplaceAllStringFunc(text, func(spaces string) string {
-		result := ""
-		for i := 0; i < len(spaces); i++ {
-			if i == 0 {
-				result += " "
-			} else {
-				result += "&nbsp;"
-			}
+
+	var b strings.Builder
+	b.WriteString(`<div style="font-family: monospace; white-space: pre-wrap; word-wrap: break-word;">`)
+
+	for len(text) > 0 {
+		match := textLinkPattern.FindStringIndex(text)
+		if match == nil {
+			b.WriteString(renderHTMLText(text))
+			break
 		}
-		return result
+
+		b.WriteString(renderHTMLText(text[:match[0]]))
+		link := text[match[0]:match[1]]
+
+		if isHTTPURL(link) {
+			href, trailing := trimURLTrailingPunctuation(link)
+			b.WriteString(`<a href="`)
+			b.WriteString(htmlTextEscaper.Replace(href))
+			b.WriteString(`" target="_blank" rel="noopener noreferrer">`)
+			b.WriteString(htmlTextEscaper.Replace(href))
+			b.WriteString(`</a>`)
+			b.WriteString(renderHTMLText(trailing))
+		} else {
+			b.WriteString(`<a href="mailto:`)
+			b.WriteString(htmlTextEscaper.Replace(link))
+			b.WriteString(`">`)
+			b.WriteString(htmlTextEscaper.Replace(link))
+			b.WriteString(`</a>`)
+		}
+
+		text = text[match[1]:]
+	}
+
+	b.WriteString("</div>")
+	return b.String()
+}
+
+func isHTTPURL(value string) bool {
+	return strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")
+}
+
+// trimURLTrailingPunctuation 把 URL 末尾的常见标点从链接中剥离：句号、逗号等
+// 总是剥离；右括号只有在 URL 内没有对应左括号时才剥离，保留成对括号内的路径。
+// 括号计数只统计一次，剥离时递减，避免对每个尾部字符重新扫描整个 URL。
+func trimURLTrailingPunctuation(url string) (string, string) {
+	if url == "" {
+		return "", ""
+	}
+	var counts [256]int
+	for i := 0; i < len(url); i++ {
+		counts[url[i]]++
+	}
+
+	end := len(url)
+	for end > 0 {
+		c := url[end-1]
+		switch c {
+		case '.', ',', ';', ':', '!', '?', '\'', '"':
+			counts[c]--
+			end--
+		case ')', ']', '}':
+			var open byte
+			switch c {
+			case ')':
+				open = '('
+			case ']':
+				open = '['
+			default:
+				open = '{'
+			}
+			if counts[c] > counts[open] {
+				counts[c]--
+				end--
+			} else {
+				return url[:end], url[end:]
+			}
+		default:
+			return url[:end], url[end:]
+		}
+	}
+	return url[:end], url[end:]
+}
+
+// renderHTMLText 转义文本上下文中的特殊字符，并保留现有的换行与连续空格展示。
+func renderHTMLText(text string) string {
+	if text == "" {
+		return ""
+	}
+
+	rendered := htmlTextEscaper.Replace(text)
+	rendered = strings.ReplaceAll(rendered, "\r\n", "\n")
+	rendered = strings.ReplaceAll(rendered, "\r", "\n")
+	rendered = strings.ReplaceAll(rendered, "\n", "<br>")
+	return textSpaceRun.ReplaceAllStringFunc(rendered, func(spaces string) string {
+		return " " + strings.Repeat("&nbsp;", len(spaces)-1)
 	})
-	
-	// 检测并转换URL为链接
-	urlRegex := regexp.MustCompile(`https?://[^\s<>"]+`)
-	text = urlRegex.ReplaceAllStringFunc(text, func(url string) string {
-		return `<a href="` + url + `" target="_blank" rel="noopener noreferrer">` + url + `</a>`
-	})
-	
-	// 检测并转换邮箱地址为链接
-	emailRegex := regexp.MustCompile(`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`)
-	text = emailRegex.ReplaceAllStringFunc(text, func(email string) string {
-		return `<a href="mailto:` + email + `">` + email + `</a>`
-	})
-	
-	// 包装在HTML结构中
-	return `<div style="font-family: monospace; white-space: pre-wrap; word-wrap: break-word;">` + text + `</div>`
 }
