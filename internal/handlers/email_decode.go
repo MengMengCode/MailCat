@@ -201,7 +201,7 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 	}
 
 	if strings.HasPrefix(mediaType, "multipart/") {
-		if err := walkMultipart(msg.Body, mediaType, params["boundary"], params["start"], parsed); err != nil {
+		if err := walkMultipart(msg.Body, mediaType, params["boundary"], params["start"], 1, &multipartBudget{}, parsed); err != nil {
 			return nil, err
 		}
 		return parsed, nil
@@ -229,17 +229,41 @@ func parseRawEmail(raw string) (*decodedEmail, error) {
 	return parsed, nil
 }
 
+// 嵌套深度与 part 总数上限：防止恶意构造的多层 multipart 让解析成本随深度平方
+// 增长（每一层都会重新扫描父 reader 的边界），也避免单个请求出现无限多个 part。
+const (
+	maxMultipartDepth = 32
+	maxMultipartParts = 1000
+)
+
+// multipartBudget 在一次顶层解析内跨嵌套层级共享，累计 part 总数。
+type multipartBudget struct {
+	parts int
+}
+
+func (b *multipartBudget) count() error {
+	b.parts++
+	if b.parts > maxMultipartParts {
+		return fmt.Errorf("multipart has more than %d parts", maxMultipartParts)
+	}
+	return nil
+}
+
 // walkMultipart 递归遍历 multipart。每个 part 只按自己的 CTE 解码，再按自己的
 // charset 转换；外层 CTE 不适用于 multipart 的子 part。缺 boundary、缺少 closing
 // boundary、part 截断或解码失败都返回 error。附件（包括嵌套 multipart 附件）
-// 整棵子树跳过。
+// 整棵子树跳过。嵌套深度超过 maxMultipartDepth、累计 part 数超过
+// maxMultipartParts 时返回 error。
 //
 // multipart/related 按 start 参数选择的根 part 作为正文来源：start 与某个直接
 // 子 part 的 Content-ID 匹配时使用该 part（子 part 是 multipart 时使用其递归
 // 结果），没有 start 时取第一个子 part；声明了 start 但找不到匹配时同样回退到
 // 第一个子 part。根的身份只由 start/Content-ID 决定，与它能否作为正文展示无关：
 // 命中的根若是附件或非文本 part，正文保持为空，绝不回退到资源子 part。
-func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *decodedEmail) error {
+func walkMultipart(reader io.Reader, mediaType, boundary, start string, depth int, budget *multipartBudget, parsed *decodedEmail) error {
+	if depth > maxMultipartDepth {
+		return fmt.Errorf("multipart nesting deeper than %d levels", maxMultipartDepth)
+	}
 	if boundary == "" {
 		return fmt.Errorf("multipart missing boundary")
 	}
@@ -257,6 +281,10 @@ func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *
 		if err != nil {
 			return fmt.Errorf("read multipart: %w", err)
 		}
+		if err := budget.count(); err != nil {
+			part.Close()
+			return err
+		}
 
 		contentType := part.Header.Get("Content-Type")
 		partType := "text/plain" // 无 Content-Type 的 part 按默认纯文本处理
@@ -271,7 +299,7 @@ func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *
 		}
 		contentID := normalizeContentID(part.Header.Get("Content-ID"))
 
-		partResult, err := decodeMultipartPart(part, partType, partParams)
+		partResult, err := decodeMultipartPart(part, partType, partParams, depth, budget)
 		part.Close()
 		if err != nil {
 			return err
@@ -303,13 +331,13 @@ func walkMultipart(reader io.Reader, mediaType, boundary, start string, parsed *
 
 // decodeMultipartPart 把单个 part 解码成候选正文；附件、非文本 part 返回空结果，
 // 嵌套 multipart 用其自己的 boundary/start 递归处理。
-func decodeMultipartPart(part *multipart.Part, partType string, partParams map[string]string) (*decodedEmail, error) {
+func decodeMultipartPart(part *multipart.Part, partType string, partParams map[string]string, depth int, budget *multipartBudget) (*decodedEmail, error) {
 	result := &decodedEmail{}
 	if isAttachment(part.Header.Get("Content-Disposition")) {
 		return result, nil
 	}
 	if strings.HasPrefix(partType, "multipart/") {
-		if err := walkMultipart(part, partType, partParams["boundary"], partParams["start"], result); err != nil {
+		if err := walkMultipart(part, partType, partParams["boundary"], partParams["start"], depth+1, budget, result); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -405,20 +433,40 @@ func decodeCharset(content, charsetLabel string) (string, error) {
 	case "iso-2022-jp", "csiso2022jp":
 		// x/text 在该标签下会把 JIS 区点的越界第二字节（如 0x7F）映射到
 		// 相邻区点且不报错，必须在解码前按 RFC 1468 的状态机校验。
-		if err := validateISO2022JP([]byte(content)); err != nil {
+		// 同时修正换行处理：见 normalizeISO2022JP。
+		fixed, err := normalizeISO2022JP([]byte(content))
+		if err != nil {
 			return "", fmt.Errorf("content is not valid %q: %w", label, err)
 		}
+		content = string(fixed)
 	}
 
-	// 与 charset.NewReaderLabel 使用同一套 WHATWG label；这里直接取原始
-	// Encoding，避免 x/net 的 HTMLEscapeUnsupported 把不可编码的 rune
-	// 转成 HTML 转义序列而掩盖错误。
-	enc, err := htmlindex.Get(label)
-	if err != nil {
-		return "", fmt.Errorf("unsupported charset %q: %w", label, err)
-	}
+	// UTF-16/UTF-16LE/BE：utf-16 与常见别名 utf16 按 RFC 2781 由 BOM 决定
+	// 字节序；在 htmlindex 之前处理，避免 utf16 这类不在 WHATWG 列表里的
+	// 标签被当成未知字符集拒绝。
+	var (
+		enc encoding.Encoding
+		err error
+	)
 	if normalized == "utf-16" || normalized == "utf16" {
 		enc, content = utf16BOMEncoding(content)
+	} else {
+		// 常见但不在 WHATWG 标签表里的系统别名（如 cp936、cp950）映射到
+		// 同一套编码；其余标签仍按 htmlindex 的 WHATWG 列表解析。
+		lookup := label
+		switch normalized {
+		case "cp936":
+			lookup = "gbk"
+		case "cp950":
+			lookup = "big5"
+		}
+		// 与 charset.NewReaderLabel 使用同一套 WHATWG label；这里直接取原始
+		// Encoding，避免 x/net 的 HTMLEscapeUnsupported 把不可编码的 rune
+		// 转成 HTML 转义序列而掩盖错误。
+		enc, err = htmlindex.Get(lookup)
+		if err != nil {
+			return "", fmt.Errorf("unsupported charset %q: %w", label, err)
+		}
 	}
 	// WHATWG 把 iso-2022-cn、hz-gb-2312 等未实现的标签映射为 replacement，
 	// 解码结果只有 U+FFFD，没有可用的文本表示，按不支持的字符集拒绝。
@@ -493,74 +541,98 @@ func utf16BOMEncoding(content string) (encoding.Encoding, string) {
 	return unicode.UTF16(endianness, unicode.IgnoreBOM), string(data)
 }
 
-// validateISO2022JP 按 RFC 1468 的状态机校验 ISO-2022-JP 字节序列，至少覆盖
-// x/text 会静默接受的越界 JIS 区点字节对。ASCII、JIS X 0201 Roman、片假名和
-// JIS X 0208/0212 状态与 x/text 解码器保持一致；JIS 状态下换行回到 ASCII。
-func validateISO2022JP(content []byte) error {
+// normalizeISO2022JP 按 RFC 1468 的状态机校验 ISO-2022-JP 字节序列，并返回
+// 供 x/text 解码器使用的等价序列：
+//   - 校验 JIS 区点字节对（x/text 会把越界第二字节静默映射到相邻区点）；
+//   - JIS 状态下换行回到 ASCII（与解码器在 LF 处的复位行为一致）；片假名
+//     状态下换行同样回到 ASCII。遇到行尾时先补 ESC ( B 再输出行尾字节：
+//     x/text 能识别 LF 但会把 CR 当作双字节首字节，直接交给它会让 CRLF
+//     邮件在 CR 处解码出错。
+//
+// 超出范围的字节、截断的转义序列、截断的双字节对、未知转义和 8-bit 字节都返回 error。
+func normalizeISO2022JP(content []byte) ([]byte, error) {
 	const (
 		asciiState = iota
 		katakanaState
 		jis0208State
 		jis0212State
 	)
+	const asciiEscape = "\x1b(B"
 	state := asciiState
+	out := make([]byte, 0, len(content))
 	for i := 0; i < len(content); {
 		c0 := content[i]
 		if c0 >= utf8.RuneSelf {
-			return fmt.Errorf("invalid byte 0x%02x at offset %d", c0, i)
+			return nil, fmt.Errorf("invalid byte 0x%02x at offset %d", c0, i)
 		}
 		if c0 == 0x1B {
 			if i+2 >= len(content) {
-				return fmt.Errorf("truncated escape sequence at offset %d", i)
+				return nil, fmt.Errorf("truncated escape sequence at offset %d", i)
 			}
 			c1, c2 := content[i+1], content[i+2]
 			switch {
 			case c1 == '$' && (c2 == '@' || c2 == 'B'):
 				state = jis0208State
+				out = append(out, content[i:i+3]...)
 				i += 3
 			case c1 == '$' && c2 == '(':
 				if i+3 >= len(content) || content[i+3] != 'D' {
-					return fmt.Errorf("invalid escape sequence at offset %d", i)
+					return nil, fmt.Errorf("invalid escape sequence at offset %d", i)
 				}
 				state = jis0212State
+				out = append(out, content[i:i+4]...)
 				i += 4
-			case c1 == '(' && (c2 == 'B' || c2 == 'J'):
-				state = asciiState
-				i += 3
-			case c1 == '(' && c2 == 'I':
-				state = katakanaState
+			case c1 == '(' && (c2 == 'B' || c2 == 'J' || c2 == 'I'):
+				if c2 == 'I' {
+					state = katakanaState
+				} else {
+					state = asciiState
+				}
+				out = append(out, content[i:i+3]...)
 				i += 3
 			default:
-				return fmt.Errorf("invalid escape sequence at offset %d", i)
+				return nil, fmt.Errorf("invalid escape sequence at offset %d", i)
 			}
+			continue
+		}
+
+		// 行尾处理：JIS/片假名状态下回到 ASCII，先补 ESC ( B 再原样输出行尾，
+		// 避免 CR 被解码器当成双字节首字节。
+		if state != asciiState && (c0 == '\r' || c0 == '\n') {
+			lineEndLen := 1
+			if c0 == '\r' && i+1 < len(content) && content[i+1] == '\n' {
+				lineEndLen = 2
+			}
+			out = append(out, asciiEscape...)
+			out = append(out, content[i:i+lineEndLen]...)
+			state = asciiState
+			i += lineEndLen
 			continue
 		}
 
 		switch state {
 		case asciiState:
+			out = append(out, c0)
 			i++
 		case katakanaState:
 			if c0 < 0x21 || c0 >= 0x60 {
-				return fmt.Errorf("invalid katakana byte 0x%02x at offset %d", c0, i)
+				return nil, fmt.Errorf("invalid katakana byte 0x%02x at offset %d", c0, i)
 			}
+			out = append(out, c0)
 			i++
 		default:
-			if c0 == 0x0A {
-				state = asciiState
-				i++
-				continue
-			}
 			if i+1 >= len(content) {
-				return fmt.Errorf("truncated JIS pair at offset %d", i)
+				return nil, fmt.Errorf("truncated JIS pair at offset %d", i)
 			}
 			c1 := content[i+1]
 			if c0 < 0x21 || c0 > 0x7E || c1 < 0x21 || c1 > 0x7E {
-				return fmt.Errorf("invalid JIS pair 0x%02x 0x%02x at offset %d", c0, c1, i)
+				return nil, fmt.Errorf("invalid JIS pair 0x%02x 0x%02x at offset %d", c0, c1, i)
 			}
+			out = append(out, c0, c1)
 			i += 2
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // selectBody 为同类 part 选择正文：优先保留非空白内容，但只有空白内容时

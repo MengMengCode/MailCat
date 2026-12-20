@@ -100,6 +100,35 @@ test('raw bytes are uploaded as base64 without UTF-8 decoding', async (t) => {
   assert.equal(payload.to, 'receiver@example.com');
 });
 
+test('success log does not include raw message or response body', async (t) => {
+  const logs = [];
+  const originalLog = console.log;
+  console.log = (...args) => logs.push(args.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' '));
+  t.after(() => {
+    console.log = originalLog;
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 201,
+    async text() {
+      return JSON.stringify({ message: 'Email received successfully', email: { id: 7, raw_email: 'SECRET-RAW-ATTACHMENT-BYTES' } });
+    }
+  });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const raw = 'Subject: hello\r\nContent-Type: text/plain\r\n\r\nSECRET-BODY';
+  const message = makeMessage(readerFromChunks([new TextEncoder().encode(raw)]));
+  await worker.email(message, env, {});
+
+  const combined = logs.join('\n');
+  assert.match(combined, /"id":7/, 'success log should include the accepted email id');
+  assert.ok(!combined.includes('SECRET-RAW-ATTACHMENT-BYTES'), 'success log must not include raw response body');
+  assert.ok(!combined.includes('SECRET-BODY'), 'success log must not include raw message content');
+});
+
 test('non-UTF-8 8bit raw bytes survive base64 transport', async (t) => {
   const calls = installFetch(t);
   // GBK 编码的“你好”：C4 E3 BA C3。经 UTF-8 TextDecoder 会变成替换字符。

@@ -70,6 +70,9 @@ func (h *EmailHandler) ReceiveEmail(c *gin.Context) {
 		})
 		return
 	}
+	// 原始报文已经保存到数据库，不随接收响应回显：它可能接近请求上限，
+	// 也可能包含附件等不应出现在调用方日志里的字节。
+	email.RawEmail = ""
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message": "Email received successfully",

@@ -348,8 +348,16 @@ export default {
         return;
       }
 
-      const responseData = await response.text();
-      console.log('Email successfully sent to API:', responseData);
+      // 不记录完整响应体：它可能包含邮件元数据或原始报文，只记录状态码与 ID。
+      const responseText = await response.text();
+      let acceptedId;
+      try {
+        const parsed = JSON.parse(responseText);
+        acceptedId = parsed.id ?? (parsed.email && parsed.email.id);
+      } catch (e) {
+        // 响应不是 JSON 时只记录状态码
+      }
+      console.log('Email successfully sent to API:', { status: response.status, id: acceptedId });
       console.log('=== Email Processing Completed ===');
       
     } catch (error) {

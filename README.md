@@ -211,6 +211,9 @@ go run main.go
 - 原始报文中的每个 MIME part 在 QP/base64 解码后按自己的 `Content-Type` `charset` 转为 UTF-8；UTF-8/ASCII 原样保留。声明了且受支持的 charset 下，非法或截断字节会使接收请求返回 `400`，不会静默用替换字符冒充成功；未知 charset 也返回 `400`。没有 raw 的结构化 `body`/`html_body` 不做这类解码（见上文契约）。
 - 未声明 charset 时保持原字节兼容策略：不猜测编码、按原字节保存。若字节不是有效 UTF-8，JSON 响应中的该字段可能显示为 `U+FFFD`，但数据库内容不变。
 - 单个 `application/pdf`、`image/*` 等非文本 part，以及 `Content-Disposition: attachment`（包括 `text/*` 附件）不会进入 `body`/`html_body`，原始报文仍会保存。
+- 嵌套 `multipart` 最多 32 层、单封邮件最多 1000 个 part；超过上限的报文返回 `400` 且不入库，避免深层嵌套（每层都会重新扫描父级边界）或超多 part 拖垮解析。
+- 常见系统字符集别名 `cp936`（→ GBK）、`cp950`（→ Big5）、`utf16`（按 BOM 判序，等同 `UTF-16`）可正常解码；其余标签按 WHATWG 列表解析。
+- 接收接口的成功响应不包含原始报文（`raw_email` 字段为空），避免把接近 10MiB 的邮件内容和附件回显给调用方日志；raw 仍完整保存在数据库中。
 - 历史乱码只有在 `body`/`html_body` 存在空栏位且数据库保存了完整 raw 时，才会在读取路径从 raw 补齐空栏位；已经存储的非空内容不会重新解码或批量改写。因此“存在 raw/charset”并不等于所有历史乱码都能恢复。
 
 ---
